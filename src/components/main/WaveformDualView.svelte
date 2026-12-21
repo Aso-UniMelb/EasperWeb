@@ -16,6 +16,7 @@
   import { buildColumns } from '../../utils/subTiers.js';
   import SegmentationSettingsPanel from './SegmentationSettingsPanel.svelte';
   import SpeechRecognitionSettingsPanel from './SpeechRecognitionSettingsPanel.svelte';
+  import MorphemeSegmentationPanel from './MorphemeSegmentationPanel.svelte';
   import AutoTaggingSettingsPanel from './AutoTaggingSettingsPanel.svelte';
   import FindAndReplacePanel from './FindAndReplacePanel.svelte';
   import ValidationIssuesPanel from './ValidationIssuesPanel.svelte';
@@ -27,6 +28,7 @@
   } from '../../utils/segmentValidator.js';
 
   let { onWorkerReset } = $props();
+  const showAutoTagging = true;
 
   let waveformDualWrapperEl = $state(null);
 
@@ -824,7 +826,7 @@
   </div>
 
   <!-- Settings Panel Drawer: opens as a side panel on wide screens, or inline above transcript on narrower screens -->
-  {#if transcriptState.activeDrawer}
+  {#if transcriptState.activeDrawer && (showAutoTagging || transcriptState.activeDrawer !== 'tagging')}
     <aside class="automation-panel-slot" aria-label="Automation Tool Settings">
       <!-- Left Boundary Resizer Handle -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -854,7 +856,11 @@
             onClose={() => (transcriptState.activeDrawer = null)}
             {onWorkerReset}
           />
-        {:else if transcriptState.activeDrawer === 'tagging'}
+        {:else if transcriptState.activeDrawer === 'morpheme-segmentation'}
+          <MorphemeSegmentationPanel
+            onClose={() => (transcriptState.activeDrawer = null)}
+          />
+        {:else if showAutoTagging && transcriptState.activeDrawer === 'tagging'}
           <AutoTaggingSettingsPanel
             onClose={() => (transcriptState.activeDrawer = null)}
           />

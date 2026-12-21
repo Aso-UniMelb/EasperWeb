@@ -66,16 +66,42 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('hunspell-asm')) {
+          const normId = id.replace(/\\/g, '/');
+          if (normId.includes('node_modules')) {
+            if (normId.includes('hunspell-asm')) {
               return 'vendor-hunspell';
             }
-            if (id.includes('jszip')) {
+            if (normId.includes('jszip')) {
               return 'vendor-jszip';
             }
-            if (id.includes('svelte')) {
+            if (normId.includes('svelte')) {
               return 'vendor-svelte';
             }
+            if (
+              normId.includes('@huggingface') ||
+              normId.includes('onnxruntime') ||
+              normId.includes('cactus-needle')
+            ) {
+              return 'vendor-ml';
+            }
+          }
+          if (
+            normId.includes('/src/utils/morfessor.js') ||
+            normId.includes('/src/utils/morfessorFlatcat.js')
+          ) {
+            return 'nlp-morfessor';
+          }
+          if (
+            normId.includes('/src/components/dataset/') ||
+            normId.includes('/src/pages/DatasetBuilderPage.svelte')
+          ) {
+            return 'feature-dataset';
+          }
+          if (
+            normId.includes('/src/components/lexicon/') ||
+            normId.includes('/src/pages/LexiconsPage.svelte')
+          ) {
+            return 'feature-lexicon';
           }
         },
       },

@@ -1,17 +1,30 @@
 <script>
+  import { untrack } from 'svelte';
   import { appState } from '../../state/appState.svelte.js';
+  import { audioState } from '../../state/audioState.svelte.js';
   import { projectState } from '../../state/projectState.svelte.js';
   import { lexiconState } from '../../state/lexiconState.svelte.js';
   import { transcriptState } from '../../state/transcriptState.svelte.js';
   import { tagSuggestionState } from '../../state/tagSuggestionState.svelte.js';
-  import { autoTagSegments } from '../../utils/autoTagging.js';
+  import { taggerModelState } from '../../state/taggerModelState.svelte.js';
+  import {
+    autoTagSegments,
+    getLexiconHeadwordField,
+    resolveLexiconField,
+  } from '../../utils/autoTagging.js';
+  import { tokenizeWords, getWordAnnotations } from '../../utils/subTiers.js';
+  import { isNoteTierSegment } from '../../utils/speakers.js';
+  import IntervalPicker from './IntervalPicker.svelte';
 
   let { onClose = () => {} } = $props();
 
-  // Ensure lexicons are initialized
+  // Ensure lexicons and CRF tagger models are initialized
   $effect(() => {
     if (!lexiconState.lexicons || lexiconState.lexicons.length === 0) {
       lexiconState.init();
+    }
+    if (!taggerModelState.isInitialized && !taggerModelState.isLoading) {
+      taggerModelState.init();
     }
   });
 
@@ -37,16 +50,33 @@
   let selectedTierId = $state(null);
   let selectedFieldName = $state('');
   let overwriteExisting = $state(false);
+  let useCrfSource = $state(false);
+  let selectedCrfModelId = $state('');
+  let crfMinConfidencePct = $state(70);
   let useLexiconSource = $state(true);
   let useCurrentProjectSource = $state(true);
-  let useOtherProjectsSource = $state(true);
-  let useContextMatching = $state(true);
-  let useFuzzyMatching = $state(true);
+  let useOtherProjectsSource = $state(false);
+  let useContextMatching = $state(false);
+  let useFuzzyMatching = $state(false);
   let useContextFallback = $state(false);
   let isTagging = $state(false);
   let lastTagStats = $state(null);
   let tagFeedbackMessage = $state('');
   let tagFeedbackType = $state('info'); // 'success' | 'warning' | 'error' | 'info'
+
+  // CRF Training / Fine-tuning UI state
+  let showTrainDrawer = $state(false);
+  let trainMode = $state('new'); // 'new' | 'finetune'
+  let newModelTitle = $state('');
+  let trainProjectIds = $state(new Set());
+  let trainProjectTierMap = $state({}); // { [projectId]: subTierId }
+  let trainIncludeLexicon = $state(false);
+  let trainLexiconField = $state('');
+  let trainEpochsChoice = $state('auto'); // 'auto' | '25' | '40' | '60'
+  let exportStripBigrams = $state(false);
+  let isTrainingCrf = $state(false);
+  let trainProgressPct = $state(0);
+  let importCrfInputEl = $state(null);
 
   // Sync selected tier
   $effect(() => {
@@ -121,36 +151,306 @@
   });
 
   const segmentsCount = $derived(transcriptState.segments.length);
+  const rangeSegments = $derived(transcriptState.segmentsInSelectedRange);
+  const rangeSegmentsCount = $derived(rangeSegments.length);
   const selectedSegmentId = $derived(transcriptState.selectedSegmentId);
   const selectedSegment = $derived(
     transcriptState.segments.find((s) => s.id === selectedSegmentId) || null,
   );
 
-  const matchingOtherProjectsCount = $derived.by(() => {
-    const tierName = (selectedTier?.name || '').trim().toLowerCase();
-    const activeId = projectState.activeProjectId;
-    if (!tierName) return 0;
-    let count = 0;
-    for (const p of projectState.projects || []) {
-      if (!p || p.id === activeId || !Array.isArray(p.segments) || p.segments.length === 0) {
-        continue;
-      }
-      const hasMatch = (p.subTiers || []).some(
-        (st) =>
-          (st.type === 'word' || st.type === 'morpheme') &&
-          (st.name || '').trim().toLowerCase() === tierName,
-      );
-      if (hasMatch) count++;
-    }
-    return count;
-  });
+  const matchingOtherProjects = $derived(
+    selectedTier ? tagSuggestionState.getMatchingOtherProjects(selectedTier) : [],
+  );
+  const matchingOtherProjectsCount = $derived(matchingOtherProjects.length);
+  const enabledOtherProjects = $derived(
+    matchingOtherProjects.filter((p) => p.enabled),
+  );
+  const effectiveUseOtherProjects = $derived(
+    useOtherProjectsSource && enabledOtherProjects.length > 0,
+  );
 
   const effectiveUseLexicon = $derived(
-    useLexiconSource && hasLexicon && Boolean(selectedFieldName) && lexiconEntriesCount > 0,
+    useLexiconSource &&
+      hasLexicon &&
+      Boolean(selectedFieldName) &&
+      lexiconEntriesCount > 0,
   );
+  const selectedCrfModel = $derived(
+    selectedCrfModelId
+      ? taggerModelState.models.find((m) => m.id === selectedCrfModelId) || null
+      : null,
+  );
+  const effectiveUseCrf = $derived(useCrfSource && Boolean(selectedCrfModel));
   const hasAnyTagSource = $derived(
-    effectiveUseLexicon || useCurrentProjectSource || useOtherProjectsSource,
+    effectiveUseCrf ||
+      effectiveUseLexicon ||
+      useCurrentProjectSource ||
+      effectiveUseOtherProjects,
   );
+
+  // Sync selectedCrfModelId from selectedTier.taggerModelId when tier or loaded models change
+  $effect(() => {
+    const tierModelId = selectedTier?.taggerModelId || '';
+    const models = taggerModelState.models || [];
+    untrack(() => {
+      if (tierModelId && models.some((m) => m.id === tierModelId)) {
+        selectedCrfModelId = tierModelId;
+      } else if (
+        selectedCrfModelId &&
+        !models.some((m) => m.id === selectedCrfModelId)
+      ) {
+        selectedCrfModelId = '';
+      }
+    });
+  });
+
+  function linkCrfModelToSelectedTier(modelId) {
+    selectedCrfModelId = modelId || '';
+    tagSuggestionState.invalidateAll();
+    if (!selectedTier || !projectState.activeProject) return;
+    if ((selectedTier.taggerModelId || '') === (modelId || '')) return;
+    const curSubTiers = projectState.activeProject.subTiers || [];
+    const updatedSubTiers = curSubTiers.map((t) =>
+      Number(t.id) === Number(selectedTier.id)
+        ? { ...t, taggerModelId: modelId || '' }
+        : t,
+    );
+    projectState
+      .updateProjectSettings(projectState.activeProject.id, {
+        subTiers: updatedSubTiers,
+      })
+      .catch(() => {});
+  }
+
+  // Projects eligible for CRF training (all saved projects that have >= 1 tokenised sub-tier)
+  const trainableProjects = $derived.by(() => {
+    const activeId = projectState.activeProjectId;
+    const activeProj = projectState.activeProject;
+    const rawList = projectState.projects || [];
+    const seen = new Set();
+    const allProjs = [];
+
+    if (activeProj) {
+      seen.add(activeProj.id);
+      allProjs.push({
+        ...activeProj,
+        segments: transcriptState.segments || [],
+        isCurrent: true,
+      });
+    }
+    for (const p of rawList) {
+      if (!p || seen.has(p.id)) continue;
+      seen.add(p.id);
+      allProjs.push({ ...p, isCurrent: p.id === activeId });
+    }
+
+    const out = [];
+    for (const p of allProjs) {
+      const wordTiers = (p.subTiers || []).filter(
+        (st) => st.type === 'word' || st.type === 'morpheme',
+      );
+      if (wordTiers.length === 0) continue;
+
+      // Count tagged tokens per tokenised tier in this project
+      const tierStats = wordTiers.map((wt) => {
+        let taggedTokens = 0;
+        let taggedSegs = 0;
+        for (const seg of p.segments || []) {
+          if (!seg?.text || isNoteTierSegment(seg, p.speakers || [])) continue;
+          const words = tokenizeWords(seg.text, wt.splitters);
+          if (words.length === 0) continue;
+          const anns = getWordAnnotations(seg, wt.id, words.length);
+          let segTagged = 0;
+          for (const a of anns) {
+            if (a && String(a).trim()) segTagged++;
+          }
+          if (segTagged > 0) {
+            taggedSegs++;
+            taggedTokens += segTagged;
+          }
+        }
+        return { ...wt, taggedTokens, taggedSegs };
+      });
+
+      out.push({
+        project: p,
+        id: p.id,
+        title: p.title || 'Untitled Project',
+        isCurrent: p.isCurrent,
+        wordTiers: tierStats,
+      });
+    }
+    return out;
+  });
+
+  function openTrainDrawer(mode = 'new') {
+    trainMode = mode === 'finetune' && selectedCrfModel ? 'finetune' : 'new';
+    const defaultTitle = `${projectState.activeProject?.title || 'Project'} ${selectedTier?.name || 'POS'} Tagger`;
+    if (!newModelTitle.trim()) {
+      newModelTitle = defaultTitle;
+    }
+    trainLexiconField = selectedFieldName || availableFields[0]?.name || '';
+
+    // Default to ONLY current project checked so test / other-language projects are never mixed in automatically
+    const initialSet = new Set();
+    if (projectState.activeProjectId) {
+      initialSet.add(projectState.activeProjectId);
+    }
+    trainProjectIds = initialSet;
+
+    // Auto-pick best matching tier per trainable project
+    const targetName = (selectedTier?.name || '').trim().toLowerCase();
+    const mapObj = {};
+    for (const item of trainableProjects) {
+      if (item.isCurrent && selectedTier) {
+        mapObj[item.id] = selectedTier.id;
+      } else {
+        const byName = item.wordTiers.find(
+          (t) => (t.name || '').trim().toLowerCase() === targetName,
+        );
+        mapObj[item.id] = (byName || item.wordTiers[0]).id;
+      }
+    }
+    trainProjectTierMap = mapObj;
+    showTrainDrawer = true;
+  }
+
+  function toggleTrainProject(projId) {
+    const next = new Set(trainProjectIds);
+    if (next.has(projId)) next.delete(projId);
+    else next.add(projId);
+    trainProjectIds = next;
+  }
+
+  async function handleTrainOrUpdateCrf() {
+    const projectSelections = [];
+    for (const item of trainableProjects) {
+      if (!trainProjectIds.has(item.id)) continue;
+      const chosenTierId = trainProjectTierMap[item.id];
+      const tierObj =
+        item.wordTiers.find((t) => Number(t.id) === Number(chosenTierId)) ||
+        item.wordTiers[0];
+      if (tierObj) {
+        projectSelections.push({ project: item.project, tier: tierObj });
+      }
+    }
+
+    const useLexForTrain =
+      trainIncludeLexicon && hasLexicon && Boolean(trainLexiconField);
+    if (projectSelections.length === 0 && !useLexForTrain) {
+      tagFeedbackType = 'error';
+      tagFeedbackMessage =
+        'Select at least one project (or enable Lexicon bootstrapping) to train the CRF model.';
+      return;
+    }
+
+    isTrainingCrf = true;
+    trainProgressPct = 2;
+    tagFeedbackMessage = '';
+
+    try {
+      const baseModel =
+        trainMode === 'finetune' && selectedCrfModel ? selectedCrfModel : null;
+      const lexFieldObj = useLexForTrain
+        ? resolveLexiconField(activeLexicon, trainLexiconField)
+        : null;
+      const hwFieldObj = useLexForTrain
+        ? getLexiconHeadwordField(activeLexicon)
+        : null;
+
+      const res = await taggerModelState.trainAndSave({
+        title:
+          trainMode === 'finetune' && baseModel
+            ? baseModel.title
+            : newModelTitle.trim() ||
+              `${selectedTier?.name || 'POS'} CRF Tagger`,
+        tierName: selectedTier?.name || '',
+        splitters: selectedTier?.splitters ?? ' ',
+        projectSelections,
+        lexicon: useLexForTrain ? activeLexicon : null,
+        lexiconField: lexFieldObj,
+        headwordField: hwFieldObj,
+        baseModel,
+        epochs:
+          trainEpochsChoice === 'auto' ? 'auto' : Number(trainEpochsChoice),
+        onProgress: (pct) => {
+          trainProgressPct = pct;
+        },
+      });
+
+      if (!res.success) {
+        tagFeedbackType = 'error';
+        tagFeedbackMessage = res.error || 'CRF training failed.';
+        return;
+      }
+
+      useCrfSource = true;
+      linkCrfModelToSelectedTier(res.model.id);
+      showTrainDrawer = false;
+
+      const accText =
+        res.stats.valAccuracy !== null
+          ? ` • ${Math.round(res.stats.valAccuracy * 100)}% held-out accuracy`
+          : '';
+      tagFeedbackType = 'success';
+      tagFeedbackMessage = `${baseModel ? 'Updated' : 'Trained'} CRF model "${res.model.title}" (${res.stats.annotatedTokensCount} tokens, ${res.stats.tagsCount} tags, ${res.stats.epochsTrained} epochs${accText}).`;
+      appState.statusMessage = tagFeedbackMessage;
+    } catch (err) {
+      console.error('[AutoTagging] CRF training error:', err);
+      tagFeedbackType = 'error';
+      tagFeedbackMessage = `CRF training failed: ${err.message || err}`;
+    } finally {
+      isTrainingCrf = false;
+      trainProgressPct = 0;
+    }
+  }
+
+  async function handleImportCrfFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const imported = await taggerModelState.importFromFile(file);
+      useCrfSource = true;
+      linkCrfModelToSelectedTier(imported.id);
+      tagFeedbackType = 'success';
+      tagFeedbackMessage = `Imported CRF model "${imported.title}" (${imported.tags.length} tags).`;
+    } catch (err) {
+      console.error('[AutoTagging] Failed to import CRF model:', err);
+      tagFeedbackType = 'error';
+      tagFeedbackMessage = `Import failed: ${err.message || err}`;
+    } finally {
+      if (e.target) e.target.value = '';
+    }
+  }
+
+  async function handleExportSelectedCrf() {
+    if (!selectedCrfModel) return;
+    try {
+      const res = await taggerModelState.exportToFile(selectedCrfModel.id, {
+        stripBigrams: exportStripBigrams,
+      });
+      if (res?.saved) {
+        tagFeedbackType = 'success';
+        tagFeedbackMessage = `Exported "${res.filename}"${exportStripBigrams ? ' (without bigram features)' : ''}.`;
+      }
+    } catch (err) {
+      tagFeedbackType = 'error';
+      tagFeedbackMessage = `Export failed: ${err.message || err}`;
+    }
+  }
+
+  async function handleDeleteSelectedCrf() {
+    if (!selectedCrfModel) return;
+    const ok = window.confirm(
+      `Delete CRF tagger model "${selectedCrfModel.title}"?`,
+    );
+    if (!ok) return;
+    const deletedTitle = selectedCrfModel.title;
+    await taggerModelState.deleteModel(selectedCrfModel.id);
+    linkCrfModelToSelectedTier('');
+    tagFeedbackType = 'info';
+    tagFeedbackMessage = `Deleted CRF model "${deletedTitle}".`;
+  }
 
   async function handleAutoTag(onlySelectedSegment = false) {
     if (!selectedTier) {
@@ -175,9 +475,19 @@
     const targetSegments =
       onlySelectedSegment && selectedSegment
         ? [selectedSegment]
-        : allDialogueSegments;
+        : rangeSegments;
 
     try {
+      const compiledCrf = effectiveUseCrf
+        ? taggerModelState.getCompiledModel(selectedCrfModel.id)
+        : null;
+      const enabledOtherIds = new Set(enabledOtherProjects.map((p) => p.id));
+      const filteredOtherProjects = effectiveUseOtherProjects
+        ? (projectState.projects || []).filter(
+            (p) => p && enabledOtherIds.has(String(p.id)),
+          )
+        : [];
+
       const result = autoTagSegments({
         segments: targetSegments,
         tier: selectedTier,
@@ -188,14 +498,18 @@
         stripPunctuation: true,
         includeLexicon: effectiveUseLexicon,
         includeCurrentProject: useCurrentProjectSource,
-        includeOtherProjects: useOtherProjectsSource,
-        otherProjects: projectState.projects || [],
+        includeOtherProjects: effectiveUseOtherProjects,
+        otherProjects: filteredOtherProjects,
         activeProjectId: projectState.activeProjectId || null,
         currentSpeakers: projectState.activeProject?.speakers || [],
         allProjectSegments: allDialogueSegments,
         useContext: useContextMatching,
         useFuzzy: useFuzzyMatching,
         useContextFallback,
+        includeCrfModel: Boolean(compiledCrf),
+        crfModel: compiledCrf,
+        crfMinConfidence: crfMinConfidencePct / 100,
+        minConfidence: crfMinConfidencePct / 100,
       });
 
       if (!result.success) {
@@ -205,31 +519,41 @@
         return;
       }
 
-      if (onlySelectedSegment && selectedSegment) {
-        const updated = result.updatedSegments[0];
-        const idx = transcriptState.segments.findIndex(
-          (s) => s.id === updated.id,
+      if (result.stats.modifiedSegmentsCount > 0) {
+        transcriptState.pushUndo(
+          onlySelectedSegment
+            ? 'Auto tag segment'
+            : audioState.isIntervalSelected
+              ? 'Auto tag range'
+              : 'Auto tag all',
         );
-        if (idx !== -1) {
-          transcriptState.segments[idx] = { ...updated };
-          transcriptState.segments = [...transcriptState.segments];
+
+        if (onlySelectedSegment && selectedSegment) {
+          const updated = result.updatedSegments[0];
+          const idx = transcriptState.segments.findIndex(
+            (s) => s.id === updated.id,
+          );
+          if (idx !== -1) {
+            transcriptState.segments[idx] = { ...updated };
+            transcriptState.segments = [...transcriptState.segments];
+          }
+        } else {
+          const updatedById = new Map(
+            result.updatedSegments.map((s) => [s.id, { ...s }]),
+          );
+          transcriptState.segments = transcriptState.segments.map(
+            (s) => updatedById.get(s.id) || s,
+          );
         }
-      } else {
-        const updatedById = new Map(
-          result.updatedSegments.map((s) => [s.id, { ...s }]),
-        );
-        transcriptState.segments = transcriptState.segments.map(
-          (s) => updatedById.get(s.id) || s,
-        );
-      }
 
-      if (transcriptState.fullResult?.segments) {
-        transcriptState.fullResult.segments = transcriptState.segments;
-      }
+        if (transcriptState.fullResult?.segments) {
+          transcriptState.fullResult.segments = transcriptState.segments;
+        }
 
-      // Notify, refresh suggestion cache, and persist changes
-      tagSuggestionState.invalidateAll();
-      transcriptState.notifySegmentsChange();
+        // Notify, refresh suggestion cache, and persist changes
+        tagSuggestionState.invalidateAll();
+        transcriptState.notifySegmentsChange();
+      }
 
       // If user selected a field different from current tier.lexiconField, update project settings
       if (
@@ -259,7 +583,7 @@
         appState.statusMessage = tagFeedbackMessage;
       } else if (result.stats.alreadyTaggedCount > 0 && !overwriteExisting) {
         tagFeedbackType = 'info';
-        tagFeedbackMessage = `All words in the ${onlySelectedSegment ? 'selected segment' : 'segments'} already had tags. Change mode to "Overwrite All Tags" to replace existing tags.`;
+        tagFeedbackMessage = `All words in the ${onlySelectedSegment ? 'selected segment' : audioState.isIntervalSelected ? 'selected range' : 'segments'} already had tags. Check "Overwrite existing tags" to replace existing tags.`;
       } else {
         tagFeedbackType = 'warning';
         tagFeedbackMessage =
@@ -331,6 +655,31 @@
       </div>
     {:else}
       <div class="tagging-row">
+        <!-- Audio Range Selection -->
+        {#if audioState.totalAudioDuration > 0}
+          <div class="range-select-container">
+            <div class="range-head">
+              <span>Range</span>
+              {#if audioState.isIntervalSelected}
+                <button
+                  type="button"
+                  class="btn-reset-interval"
+                  onclick={() => {
+                    audioState.resetInterval();
+                    requestAnimationFrame(() =>
+                      transcriptState.drawVerticalWaveform(),
+                    );
+                  }}
+                  title="Use entire audio recording"
+                >
+                  Reset to full
+                </button>
+              {/if}
+            </div>
+            <IntervalPicker />
+          </div>
+        {/if}
+
         <!-- 1. Target Sub-tier Selection -->
         <div class="tier-select-container">
           <div class="field-label-row">
@@ -353,12 +702,314 @@
               </option>
             {/each}
           </select>
+
+          <label class="overwrite-check-label">
+            <input
+              type="checkbox"
+              bind:checked={overwriteExisting}
+              disabled={isTagging}
+            />
+            <span>Overwrite existing tags</span>
+          </label>
         </div>
 
-        <!-- 2. Tag Sources -->
+        <!-- 2. CRF Tagger Model (Shareable Incremental Sequence Model) -->
+        <div class="sources-card crf-card">
+          <div class="crf-card-header">
+            <label class="source-check-row">
+              <input
+                type="checkbox"
+                bind:checked={useCrfSource}
+                disabled={isTagging || isTrainingCrf}
+              />
+              <span class="source-check-text">
+                <strong>CRF Tagger Model</strong>
+                {#if selectedCrfModel?.meta?.valAccuracy != null}
+                  <span class="source-sub-pill pill-acc">
+                    {Math.round(selectedCrfModel.meta.valAccuracy * 100)}% acc
+                  </span>
+                {/if}
+              </span>
+            </label>
+
+            <div class="crf-header-tools">
+              <button
+                type="button"
+                class="btn-crf-mini"
+                onclick={() =>
+                  showTrainDrawer
+                    ? (showTrainDrawer = false)
+                    : openTrainDrawer(selectedCrfModel ? 'finetune' : 'new')}
+                disabled={isTagging || isTrainingCrf}
+                title="Train a new CRF model or fine-tune an existing model on selected projects"
+              >
+                <i class="fa-solid fa-graduation-cap"></i>
+                <span>{showTrainDrawer ? 'Close' : 'Train'}</span>
+              </button>
+
+              <button
+                type="button"
+                class="btn-crf-mini"
+                onclick={() => importCrfInputEl?.click()}
+                disabled={isTagging || isTrainingCrf}
+                title="Import a shared CRF tagger model (.tagger.json)"
+              >
+                <i class="fa-solid fa-file-import"></i>
+                <span>Import</span>
+              </button>
+              <input
+                type="file"
+                accept=".json,application/json"
+                bind:this={importCrfInputEl}
+                onchange={handleImportCrfFile}
+                style="display: none;"
+              />
+            </div>
+          </div>
+
+          <div class="crf-selector-row">
+            <select
+              class="tagging-select-input"
+              value={selectedCrfModelId}
+              onchange={(e) => linkCrfModelToSelectedTier(e.target.value)}
+              disabled={isTagging || isTrainingCrf}
+              aria-label="Select CRF Tagger Model"
+            >
+              <option value="">
+                {taggerModelState.models.length === 0
+                  ? '(No CRF models yet — Train or Import)'
+                  : '(None selected)'}
+              </option>
+              {#each taggerModelState.models as m (m.id)}
+                <option value={m.id}>
+                  {m.title} ({m.tags?.length || 0} tags{m.meta?.trainedTokens
+                    ? ` · ${m.meta.trainedTokens} tok`
+                    : ''})
+                </option>
+              {/each}
+            </select>
+
+            {#if selectedCrfModel}
+              <button
+                type="button"
+                class="btn-crf-icon"
+                onclick={handleExportSelectedCrf}
+                title="Export model (.tagger.json). Contains no audio or full utterances, but includes word forms (and word pairs unless excluded below)."
+                aria-label="Export CRF model"
+              >
+                <i class="fa-solid fa-file-export"></i>
+              </button>
+              <button
+                type="button"
+                class="btn-crf-icon is-danger"
+                onclick={handleDeleteSelectedCrf}
+                title="Delete selected CRF model"
+                aria-label="Delete CRF model"
+              >
+                <i class="fa-solid fa-trash-can"></i>
+              </button>
+            {/if}
+          </div>
+
+          {#if selectedCrfModel}
+            <label
+              class="source-check-row is-muted"
+              title="Exported .tagger.json files contain no audio and no complete utterances, but do contain word forms. Check this to omit word-pair bigram (bg:*) features when exporting."
+            >
+              <input
+                type="checkbox"
+                bind:checked={exportStripBigrams}
+                disabled={isTagging || isTrainingCrf}
+              />
+              <span class="source-check-text">
+                Exclude word-pair (bigram) features on export
+              </span>
+            </label>
+          {/if}
+
+          <!-- Inline Manual Train / Fine-Tune Drawer -->
+          {#if showTrainDrawer}
+            <div class="crf-train-drawer">
+              <div class="train-mode-tabs">
+                <button
+                  type="button"
+                  class="train-mode-btn {trainMode === 'new' ? 'active' : ''}"
+                  onclick={() => (trainMode = 'new')}
+                  disabled={isTrainingCrf}
+                >
+                  Train New Model
+                </button>
+                <button
+                  type="button"
+                  class="train-mode-btn {trainMode === 'finetune'
+                    ? 'active'
+                    : ''}"
+                  onclick={() => (trainMode = 'finetune')}
+                  disabled={isTrainingCrf || !selectedCrfModel}
+                  title={selectedCrfModel
+                    ? `Incrementally update "${selectedCrfModel.title}"`
+                    : 'Select an existing CRF model above to fine-tune it'}
+                >
+                  Update Selected
+                </button>
+              </div>
+
+              {#if trainMode === 'new'}
+                <div class="train-field-row">
+                  <label for="crf-new-title" class="nested-field-label"
+                    >Model Name:</label
+                  >
+                  <input
+                    id="crf-new-title"
+                    type="text"
+                    class="tagging-text-input"
+                    placeholder="e.g. Bislama POS Tagger"
+                    bind:value={newModelTitle}
+                    disabled={isTrainingCrf}
+                  />
+                </div>
+              {:else if selectedCrfModel}
+                <div class="finetune-note">
+                  Updating <strong>{selectedCrfModel.title}</strong> with L2 regularization
+                  toward the existing weights.
+                </div>
+              {/if}
+
+              <div class="train-projects-box">
+                <div class="nested-field-label">
+                  Training Projects ({trainProjectIds.size} selected):
+                </div>
+                <div class="train-projects-list">
+                  {#each trainableProjects as item (item.id)}
+                    {@const checked = trainProjectIds.has(item.id)}
+                    {@const chosenTierId = trainProjectTierMap[item.id]}
+                    {@const chosenTier =
+                      item.wordTiers.find(
+                        (t) => Number(t.id) === Number(chosenTierId),
+                      ) || item.wordTiers[0]}
+                    <div
+                      class="train-proj-item {chosenTier?.taggedTokens === 0
+                        ? 'is-empty'
+                        : ''}"
+                    >
+                      <label class="train-proj-check">
+                        <input
+                          type="checkbox"
+                          {checked}
+                          onchange={() => toggleTrainProject(item.id)}
+                          disabled={isTrainingCrf}
+                        />
+                        <span class="train-proj-title" title={item.title}>
+                          {item.title}
+                        </span>
+                        {#if item.isCurrent}
+                          <span class="proj-cur-tag">Current</span>
+                        {/if}
+                      </label>
+
+                      <div class="train-proj-meta">
+                        {#if item.wordTiers.length > 1}
+                          <select
+                            class="proj-tier-mini-select"
+                            bind:value={trainProjectTierMap[item.id]}
+                            disabled={isTrainingCrf}
+                          >
+                            {#each item.wordTiers as wt (wt.id)}
+                              <option value={wt.id}>
+                                {wt.name} ({wt.taggedTokens})
+                              </option>
+                            {/each}
+                          </select>
+                        {:else if chosenTier}
+                          <span class="proj-tok-count">
+                            {chosenTier.name}: {chosenTier.taggedTokens} tok
+                          </span>
+                        {/if}
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+
+              <!-- Optional Lexicon Bootstrapping -->
+              <label
+                class="source-check-row {!hasLexicon ? 'is-muted' : ''}"
+                title="Optionally seed word->tag weights from Active Lexicon entries"
+              >
+                <input
+                  type="checkbox"
+                  bind:checked={trainIncludeLexicon}
+                  disabled={isTrainingCrf ||
+                    !hasLexicon ||
+                    availableFields.length === 0}
+                />
+                <span class="source-check-text">
+                  Include Active Lexicon entries (optional)
+                </span>
+              </label>
+
+              {#if trainIncludeLexicon && hasLexicon && availableFields.length > 0}
+                <div class="lexfield-nested">
+                  <label for="crf-train-lex-field" class="nested-field-label"
+                    >Field:</label
+                  >
+                  <select
+                    id="crf-train-lex-field"
+                    class="tagging-select-input"
+                    bind:value={trainLexiconField}
+                    disabled={isTrainingCrf}
+                  >
+                    {#each availableFields as f (f.id)}
+                      <option value={f.name}>{f.name}</option>
+                    {/each}
+                  </select>
+                </div>
+              {/if}
+
+              <div class="train-field-row">
+                <label for="crf-epochs-select" class="nested-field-label"
+                  >Epochs:</label
+                >
+                <select
+                  id="crf-epochs-select"
+                  class="tagging-select-input"
+                  bind:value={trainEpochsChoice}
+                  disabled={isTrainingCrf}
+                  title="Training passes over the corpus (Auto runs 20–36 epochs on small datasets)"
+                >
+                  <option value="auto">Auto (20–36 on small data)</option>
+                  <option value="25">25 epochs</option>
+                  <option value="40">40 epochs (deep)</option>
+                  <option value="60">60 epochs (very small data)</option>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                class="btn-train-submit"
+                onclick={handleTrainOrUpdateCrf}
+                disabled={isTrainingCrf}
+              >
+                {#if isTrainingCrf}
+                  <i class="fa-solid fa-spinner fa-spin"></i>
+                  <span>Training CRF ({trainProgressPct}%)...</span>
+                {:else}
+                  <i class="fa-solid fa-bolt"></i>
+                  <span>
+                    {trainMode === 'finetune' && selectedCrfModel
+                      ? 'Update CRF Model'
+                      : 'Train CRF Model'}
+                  </span>
+                {/if}
+              </button>
+            </div>
+          {/if}
+        </div>
+
+        <!-- 3. Lookup & Memory Sources -->
         <div class="sources-card">
           <div class="field-label-row">
-            <span class="field-label">Tag Sources</span>
+            <span class="field-label">Lookup &amp; Memory Sources</span>
           </div>
 
           <!-- Source A: Active Lexicon -->
@@ -437,21 +1088,91 @@
                 class="source-sub-pill"
                 title="Other saved projects with a tokenised sub-tier named '{selectedTier?.name}'"
               >
-                {matchingOtherProjectsCount} matching
+                {useOtherProjectsSource &&
+                enabledOtherProjects.length !== matchingOtherProjectsCount
+                  ? `${enabledOtherProjects.length}/${matchingOtherProjectsCount} selected`
+                  : `${matchingOtherProjectsCount} matching`}
               </span>
             </span>
           </label>
+
+          {#if useOtherProjectsSource}
+            <div class="other-projects-nested">
+              {#if matchingOtherProjects.length === 0}
+                <div class="other-projects-empty">
+                  No other saved projects have a "{selectedTier?.name}" tokenised
+                  sub-tier.
+                </div>
+              {:else}
+                <div class="train-projects-list">
+                  {#each matchingOtherProjects as proj (proj.id)}
+                    <div
+                      class="train-proj-item {proj.taggedCount === 0
+                        ? 'is-empty'
+                        : ''}"
+                    >
+                      <label
+                        class="train-proj-check"
+                        title="{proj.title}{proj.annotator
+                          ? ` • ${proj.annotator}`
+                          : ''} ({proj.taggedCount} tagged tokens)"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={proj.enabled}
+                          onchange={() =>
+                            tagSuggestionState.toggleOtherProject(proj.id)}
+                          disabled={isTagging}
+                        />
+                        <span class="train-proj-title">
+                          {proj.title}
+                        </span>
+                        {#if proj.annotator}
+                          <span class="proj-cur-tag">
+                            {proj.annotator}
+                          </span>
+                        {/if}
+                      </label>
+
+                      <div class="train-proj-meta">
+                        <span class="proj-tok-count">
+                          {proj.taggedCount} tok
+                        </span>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div>
 
-        <!-- 3. Matching & Ranking Options -->
+        <!-- 3. Matching & Confidence Options -->
         <div class="sources-card">
           <div class="field-label-row">
-            <span class="field-label">Matching &amp; Ranking</span>
+            <span class="field-label">Matching &amp; Confidence</span>
+          </div>
+
+          <div class="crf-conf-row">
+            <label for="crf-conf-slider" class="nested-field-label">
+              Min confidence: <strong>{crfMinConfidencePct}%</strong>
+            </label>
+            <input
+              id="crf-conf-slider"
+              type="range"
+              min="50"
+              max="95"
+              step="5"
+              bind:value={crfMinConfidencePct}
+              class="crf-conf-slider"
+              disabled={isTagging}
+              title="Only accept predicted tags (including ambiguous homographs, fuzzy matches, and CRF predictions) when posterior probability >= {crfMinConfidencePct}%"
+            />
           </div>
 
           <label
             class="source-check-row"
-            title="Rank ambiguous/homograph tags using surrounding words and tags"
+            title="Disambiguate homographs and sequence tags using surrounding context"
           >
             <input
               type="checkbox"
@@ -492,26 +1213,6 @@
           </label>
         </div>
 
-        <!-- 4. Overwrite Mode Selection -->
-        <div class="mode-select-container">
-          <div class="field-label-row">
-            <label for="auto-tag-mode-select" class="field-label">Mode</label>
-          </div>
-
-          <select
-            id="auto-tag-mode-select"
-            class="tagging-select-input mode-select"
-            value={overwriteExisting ? 'overwrite' : 'empty'}
-            onchange={(e) =>
-              (overwriteExisting = e.target.value === 'overwrite')}
-            disabled={isTagging}
-            title="Choose whether to fill untagged words only or overwrite existing tags"
-          >
-            <option value="empty">Fill Untagged Only</option>
-            <option value="overwrite">Overwrite All Tags</option>
-          </select>
-        </div>
-
         <!-- 5. Action & Live Status -->
         <div class="action-container">
           <div class="status-box">
@@ -519,6 +1220,11 @@
               <span class="status-chip chip-neutral">
                 <i class="fa-solid fa-circle-info"></i>
                 <span>No segments in project</span>
+              </span>
+            {:else if audioState.isIntervalSelected && rangeSegmentsCount === 0}
+              <span class="status-chip chip-warning">
+                <i class="fa-solid fa-crop-simple"></i>
+                <span>No segments in range</span>
               </span>
             {:else if !hasAnyTagSource}
               <span class="status-chip chip-warning">
@@ -536,9 +1242,12 @@
               <span class="status-chip chip-info">
                 <i class="fa-solid fa-tags"></i>
                 <span
-                  >Ready &bull; {segmentsCount} segment{segmentsCount === 1
+                  >Ready &bull; {rangeSegmentsCount} segment{rangeSegmentsCount ===
+                  1
                     ? ''
-                    : 's'}</span
+                    : 's'}{audioState.isIntervalSelected
+                    ? ' in range'
+                    : ''}</span
                 >
               </span>
             {/if}
@@ -549,15 +1258,25 @@
               type="button"
               class="btn-run-action"
               onclick={() => handleAutoTag(false)}
-              disabled={isTagging || segmentsCount === 0 || !hasAnyTagSource}
-              title="Auto tag words in all segments using selected sources"
+              disabled={isTagging ||
+                segmentsCount === 0 ||
+                rangeSegmentsCount === 0 ||
+                !hasAnyTagSource}
+              title={audioState.isIntervalSelected
+                ? 'Auto tag words in segments within the selected time range'
+                : 'Auto tag words in all segments using selected sources'}
             >
               {#if isTagging}
                 <i class="fa-solid fa-spinner fa-spin"></i>
                 <span>Tagging...</span>
+              {:else if audioState.isIntervalSelected && rangeSegmentsCount === 0}
+                <i class="fa-solid fa-crop-simple"></i>
+                <span>No Segments in Range</span>
               {:else}
                 <i class="fa-solid fa-wand-magic-sparkles"></i>
-                <span>Auto Tag All ({segmentsCount})</span>
+                <span>
+                  Auto Tag {audioState.isIntervalSelected ? 'Range' : 'All'} ({rangeSegmentsCount})
+                </span>
               {/if}
             </button>
 
@@ -613,6 +1332,11 @@
           <span class="stats-pill pill-tagged">
             Tagged: {lastTagStats.newlyTaggedCount}
           </span>
+          {#if lastTagStats.crfMatchedCount > 0}
+            <span class="stats-pill pill-crf">
+              CRF: {lastTagStats.crfMatchedCount}
+            </span>
+          {/if}
           {#if lastTagStats.fuzzyMatchedCount > 0}
             <span class="stats-pill pill-fuzzy">
               Fuzzy: {lastTagStats.fuzzyMatchedCount}
@@ -633,6 +1357,14 @@
               Unmatched: {lastTagStats.unmatchedCount}
             </span>
           {/if}
+          {#if lastTagStats.passesCount > 1}
+            <span
+              class="stats-pill pill-skipped"
+              title="Converged in {lastTagStats.passesCount} iterative passes"
+            >
+              Passes: {lastTagStats.passesCount}
+            </span>
+          {/if}
         </div>
       {/if}
     </div>
@@ -647,6 +1379,9 @@
     box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
     display: flex;
     flex-direction: column;
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
     margin: 0;
     animation: slideDown 0.16s ease-out;
     z-index: 10;
@@ -671,7 +1406,399 @@
   }
 
   .panel-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
     padding: 8px 12px;
+  }
+
+  .range-select-container {
+    min-width: 240px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--bg-card, #ffffff);
+    border: 1px solid var(--border-color, #e2e8f0);
+    border-radius: 6px;
+    padding: 10px 12px;
+    box-sizing: border-box;
+  }
+
+  :global([data-theme='dark']) .range-select-container {
+    background: #1e293b;
+    border-color: #334155;
+  }
+
+  .range-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.77rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--text-muted, #64748b);
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-color, #e2e8f0);
+  }
+
+  :global([data-theme='dark']) .range-head {
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+  }
+
+  .btn-reset-interval {
+    margin-left: auto;
+    background: transparent;
+    border: none;
+    font-size: 0.69rem;
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: normal;
+    color: #059669;
+    cursor: pointer;
+    padding: 0;
+    text-decoration: underline;
+  }
+
+  :global([data-theme='dark']) .btn-reset-interval {
+    color: #34d399;
+  }
+
+  .overwrite-check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--text-muted, #64748b);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .overwrite-check-label input[type='checkbox'] {
+    margin: 0;
+    accent-color: #059669;
+    cursor: pointer;
+  }
+
+  :global([data-theme='dark']) .overwrite-check-label {
+    color: #94a3b8;
+  }
+
+  .crf-card {
+    border-color: rgba(2, 132, 199, 0.35);
+  }
+
+  :global([data-theme='dark']) .crf-card {
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+
+  .crf-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .crf-header-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .btn-crf-mini {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 23px;
+    padding: 0 7px;
+    font-size: 0.69rem;
+    font-weight: 600;
+    border-radius: 4px;
+    border: 1px solid var(--border-color, #cbd5e1);
+    background: var(--bg-hover, #f8fafc);
+    color: var(--text-base, #334155);
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+
+  .btn-crf-mini:hover:not(:disabled) {
+    border-color: var(--primary-color, #0284c7);
+    color: var(--primary-color, #0284c7);
+  }
+
+  :global([data-theme='dark']) .btn-crf-mini {
+    background: #0f172a;
+    border-color: #475569;
+    color: #e2e8f0;
+  }
+
+  .crf-selector-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .btn-crf-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    border-radius: 5px;
+    border: 1px solid var(--border-color, #cbd5e1);
+    background: var(--bg-hover, #f8fafc);
+    color: var(--text-base, #475569);
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+
+  .btn-crf-icon:hover {
+    border-color: var(--primary-color, #0284c7);
+    color: var(--primary-color, #0284c7);
+  }
+
+  .btn-crf-icon.is-danger:hover {
+    border-color: #ef4444;
+    color: #ef4444;
+  }
+
+  :global([data-theme='dark']) .btn-crf-icon {
+    background: #0f172a;
+    border-color: #475569;
+    color: #cbd5e1;
+  }
+
+  .crf-conf-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 2px;
+  }
+
+  .crf-conf-slider {
+    flex: 1;
+    max-width: 150px;
+    accent-color: #0284c7;
+    cursor: pointer;
+  }
+
+  .source-sub-pill.pill-acc {
+    background: rgba(16, 185, 129, 0.16);
+    color: #059669;
+  }
+
+  :global([data-theme='dark']) .source-sub-pill.pill-acc {
+    background: rgba(16, 185, 129, 0.24);
+    color: #34d399;
+  }
+
+  .crf-train-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 4px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--border-color, #cbd5e1);
+  }
+
+  :global([data-theme='dark']) .crf-train-drawer {
+    border-top-color: #334155;
+  }
+
+  .train-mode-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+  }
+
+  .train-mode-btn {
+    height: 25px;
+    font-size: 0.71rem;
+    font-weight: 600;
+    border-radius: 5px;
+    border: 1px solid var(--border-color, #cbd5e1);
+    background: var(--bg-hover, #f8fafc);
+    color: var(--text-muted, #64748b);
+    cursor: pointer;
+  }
+
+  .train-mode-btn.active {
+    background: var(--primary-color, #0284c7);
+    border-color: var(--primary-color, #0284c7);
+    color: #ffffff;
+  }
+
+  .train-mode-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  :global([data-theme='dark']) .train-mode-btn:not(.active) {
+    background: #0f172a;
+    border-color: #475569;
+    color: #94a3b8;
+  }
+
+  .train-field-row {
+    display: grid;
+    grid-template-columns: 78px minmax(0, 1fr);
+    align-items: center;
+    gap: 6px;
+  }
+
+  .tagging-text-input {
+    width: 100%;
+    height: 27px;
+    padding: 2px 7px;
+    font-size: 0.75rem;
+    border-radius: 5px;
+    border: 1px solid var(--border-color, #cbd5e1);
+    background: var(--bg-card, #ffffff);
+    color: var(--text-heading, #0f172a);
+    box-sizing: border-box;
+  }
+
+  :global([data-theme='dark']) .tagging-text-input {
+    background: #0f172a;
+    border-color: #475569;
+    color: #f8fafc;
+  }
+
+  .finetune-note {
+    font-size: 0.7rem;
+    color: var(--text-muted, #64748b);
+    line-height: 1.35;
+  }
+
+  .train-projects-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .train-projects-list {
+    max-height: 125px;
+    overflow-y: auto;
+    border: 1px solid var(--border-color, #e2e8f0);
+    border-radius: 5px;
+    padding: 4px 6px;
+    background: var(--bg-hover, #f8fafc);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  :global([data-theme='dark']) .train-projects-list {
+    background: #0f172a;
+    border-color: #334155;
+  }
+
+  .train-proj-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 0.72rem;
+  }
+
+  .train-proj-item.is-empty {
+    opacity: 0.6;
+  }
+
+  .train-proj-check {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    cursor: pointer;
+  }
+
+  .train-proj-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--text-heading, #1e293b);
+  }
+
+  :global([data-theme='dark']) .train-proj-title {
+    color: #e2e8f0;
+  }
+
+  .proj-cur-tag {
+    font-size: 0.62rem;
+    font-weight: 700;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: rgba(2, 132, 199, 0.14);
+    color: #0284c7;
+    flex-shrink: 0;
+  }
+
+  :global([data-theme='dark']) .proj-cur-tag {
+    background: rgba(56, 189, 248, 0.2);
+    color: #38bdf8;
+  }
+
+  .train-proj-meta {
+    flex-shrink: 0;
+  }
+
+  .proj-tok-count {
+    font-size: 0.66rem;
+    color: var(--text-muted, #64748b);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  .proj-tier-mini-select {
+    font-size: 0.68rem;
+    padding: 1px 4px;
+    border-radius: 4px;
+    border: 1px solid var(--border-color, #cbd5e1);
+    background: var(--bg-card, #ffffff);
+    color: var(--text-base, #334155);
+  }
+
+  :global([data-theme='dark']) .proj-tier-mini-select {
+    background: #1e293b;
+    border-color: #475569;
+    color: #e2e8f0;
+  }
+
+  .btn-train-submit {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 29px;
+    border-radius: 5px;
+    border: none;
+    background: #0284c7;
+    color: #ffffff;
+    font-size: 0.74rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .btn-train-submit:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .stats-pill.pill-crf {
+    background: rgba(2, 132, 199, 0.16);
+    color: #0369a1;
+  }
+
+  :global([data-theme='dark']) .stats-pill.pill-crf {
+    background: rgba(56, 189, 248, 0.22);
+    color: #38bdf8;
   }
 
   .sources-card {
@@ -756,6 +1883,18 @@
     gap: 6px;
     padding-left: 20px;
     margin-bottom: 2px;
+  }
+
+  .other-projects-nested {
+    padding-left: 20px;
+    margin-top: 2px;
+  }
+
+  .other-projects-empty {
+    font-size: 0.7rem;
+    font-style: italic;
+    color: var(--text-muted, #64748b);
+    padding: 2px 0;
   }
 
   .nested-field-label {

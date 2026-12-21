@@ -62,5 +62,5 @@ EasperWeb includes an integrated **Lexicon Management**, **Hunspell WebAssembly 
   1. Link a project to an active Lexicon in Project Settings or the Auto-Tagging panel.
   2. Map each word/morpheme sub-tier (`type: 'word'`, e.g., `POS` or `Gloss`) to a target field in the lexicon (`autoTagField`).
   3. `buildLexiconLookupMap` indexes headwords (supporting both exact case and case-insensitive fallback, plus punctuation stripping via `cleanWordForLookup`) for $O(1)$ lookup across all segments.
-  4. Users can choose whether to fill only empty tag slots or overwrite existing annotations across all segments or a selected time interval.
+  4. Users can choose whether to fill only empty tag slots or overwrite existing annotations across all segments or a selected segment, and combine lexicon lookup with **CRF Tagger Models**, **Cross-Project Memory**, **Context N-Grams**, and **SymSpell Fuzzy Matching** (see [CRF Tagger, Smart Suggestions & Auto-Tagging](./crf-and-auto-tagging.md) for full details).
 

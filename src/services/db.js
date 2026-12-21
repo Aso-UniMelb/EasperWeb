@@ -5,12 +5,14 @@
  */
 
 const DB_NAME = 'easper_db';
-const DB_VERSION = 3;
+const DB_VERSION = 5;
 const STORE_PROJECTS = 'projects';
 const STORE_AUDIO = 'audio';
 const STORE_MODELS = 'asr_models';
 const STORE_MODEL_FILES = 'asr_model_files';
 const STORE_LEXICONS = 'lexicons';
+const STORE_TAGGER_MODELS = 'tagger_models';
+const STORE_MORFESSOR_MODELS = 'morfessor_models';
 
 let dbInstance = null;
 
@@ -42,6 +44,14 @@ export function openDB() {
       if (!db.objectStoreNames.contains(STORE_LEXICONS)) {
         const lexiconStore = db.createObjectStore(STORE_LEXICONS, { keyPath: 'id' });
         lexiconStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_TAGGER_MODELS)) {
+        const taggerStore = db.createObjectStore(STORE_TAGGER_MODELS, { keyPath: 'id' });
+        taggerStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_MORFESSOR_MODELS)) {
+        const morfessorStore = db.createObjectStore(STORE_MORFESSOR_MODELS, { keyPath: 'id' });
+        morfessorStore.createIndex('updatedAt', 'updatedAt', { unique: false });
       }
     };
 
@@ -365,6 +375,120 @@ export async function deleteLexicon(id) {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_LEXICONS], 'readwrite');
     const store = transaction.objectStore(STORE_LEXICONS);
+    store.delete(id);
+
+    transaction.oncomplete = () => resolve(true);
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+/**
+ * Retrieves all saved CRF tagger models sorted by updatedAt descending.
+ * @returns {Promise<Array<Object>>}
+ */
+export async function getAllTaggerModels() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_TAGGER_MODELS], 'readonly');
+    const store = transaction.objectStore(STORE_TAGGER_MODELS);
+    const request = store.getAll();
+
+    request.onsuccess = () => {
+      const list = request.result || [];
+      list.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
+      resolve(list);
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Saves or updates a CRF tagger model in IndexedDB.
+ * @param {Object} modelData
+ * @returns {Promise<Object>}
+ */
+export async function saveTaggerModel(modelData) {
+  const db = await openDB();
+  const cleanDoc = JSON.parse(JSON.stringify(modelData));
+  cleanDoc.updatedAt = new Date().toISOString();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_TAGGER_MODELS], 'readwrite');
+    const store = transaction.objectStore(STORE_TAGGER_MODELS);
+    const request = store.put(cleanDoc);
+
+    request.onsuccess = () => resolve(cleanDoc);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Deletes a CRF tagger model from IndexedDB.
+ * @param {string} id
+ * @returns {Promise<boolean>}
+ */
+export async function deleteTaggerModel(id) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_TAGGER_MODELS], 'readwrite');
+    const store = transaction.objectStore(STORE_TAGGER_MODELS);
+    store.delete(id);
+
+    transaction.oncomplete = () => resolve(true);
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+/**
+ * Retrieves all saved Morfessor segmentation models sorted by updatedAt descending.
+ * @returns {Promise<Array<Object>>}
+ */
+export async function getAllMorfessorModels() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_MORFESSOR_MODELS], 'readonly');
+    const store = transaction.objectStore(STORE_MORFESSOR_MODELS);
+    const request = store.getAll();
+
+    request.onsuccess = () => {
+      const list = request.result || [];
+      list.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
+      resolve(list);
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Saves or updates a Morfessor segmentation model in IndexedDB.
+ * @param {Object} modelData
+ * @returns {Promise<Object>}
+ */
+export async function saveMorfessorModel(modelData) {
+  const db = await openDB();
+  const cleanDoc = JSON.parse(JSON.stringify(modelData));
+  cleanDoc.updatedAt = new Date().toISOString();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_MORFESSOR_MODELS], 'readwrite');
+    const store = transaction.objectStore(STORE_MORFESSOR_MODELS);
+    const request = store.put(cleanDoc);
+
+    request.onsuccess = () => resolve(cleanDoc);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Deletes a Morfessor segmentation model from IndexedDB.
+ * @param {string} id
+ * @returns {Promise<boolean>}
+ */
+export async function deleteMorfessorModel(id) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_MORFESSOR_MODELS], 'readwrite');
+    const store = transaction.objectStore(STORE_MORFESSOR_MODELS);
     store.delete(id);
 
     transaction.oncomplete = () => resolve(true);

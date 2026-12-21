@@ -10,8 +10,9 @@ import { tokenizeWords, getWordAnnotations } from './subTiers.js';
 import { getEntryFieldValue } from './lexiconTsv.js';
 import {
   buildTagSuggestionIndex,
-  getRankedTagSuggestions,
+  inferSegmentTagPosteriors,
 } from './tagSuggestions.js';
+import { compileCrfModel } from './crfTagger.js';
 
 /**
  * Resolves a field within a lexicon matching a target identifier (by field ID or field name).
@@ -199,7 +200,17 @@ export function autoTagSegments({
   useContext = true,
   useFuzzy = false,
   useContextFallback = false,
+  includeCrfModel = false,
+  crfModel = null,
+  crfMinConfidence = 0.6,
+  minConfidence = null,
 }) {
+  const effectiveMinConfidence =
+    typeof minConfidence === 'number' && Number.isFinite(minConfidence)
+      ? minConfidence
+      : typeof crfMinConfidence === 'number' && Number.isFinite(crfMinConfidence)
+        ? crfMinConfidence
+        : 0.6;
   const emptyStats = {
     totalWords: 0,
     newlyTaggedCount: 0,
@@ -210,6 +221,8 @@ export function autoTagSegments({
     exactMatchedCount: 0,
     fuzzyMatchedCount: 0,
     contextMatchedCount: 0,
+    crfMatchedCount: 0,
+    passesCount: 0,
   };
 
   if (!Array.isArray(segments)) {
@@ -240,11 +253,19 @@ export function autoTagSegments({
   }
 
   const useLex = Boolean(includeLexicon && lexicon);
-  if (!useLex && !includeCurrentProject && !includeOtherProjects) {
+  const compiledCrf =
+    includeCrfModel && crfModel
+      ? crfModel.K
+        ? crfModel
+        : compileCrfModel(crfModel)
+      : null;
+  const useCrf = Boolean(compiledCrf);
+
+  if (!useLex && !includeCurrentProject && !includeOtherProjects && !useCrf) {
     return {
       success: false,
       error:
-        'Select at least one tag source (Active Lexicon, Current Project, or Other Saved Projects).',
+        'Select at least one tag source (CRF Tagger Model, Active Lexicon, Current Project, or Other Saved Projects).',
       updatedSegments: segments,
       stats: emptyStats,
     };
@@ -253,7 +274,7 @@ export function autoTagSegments({
   let targetField = null;
   if (useLex) {
     const fieldKey = targetFieldNameOrId || tier.lexiconField || tier.name;
-    if (!fieldKey) {
+    if (!fieldKey && !includeCurrentProject && !includeOtherProjects && !useCrf) {
       return {
         success: false,
         error: `Sub-tier "${tier.name || tier.id}" does not have an active lexicon field configured. Specify a field (such as POS or Gloss) in Project Settings or in the Auto Tagging panel.`,
@@ -262,8 +283,8 @@ export function autoTagSegments({
       };
     }
 
-    targetField = resolveLexiconField(lexicon, fieldKey);
-    if (!targetField && !includeCurrentProject && !includeOtherProjects) {
+    targetField = fieldKey ? resolveLexiconField(lexicon, fieldKey) : null;
+    if (!targetField && !includeCurrentProject && !includeOtherProjects && !useCrf) {
       return {
         success: false,
         error: `Field "${fieldKey}" was not found in lexicon "${lexicon.title || lexicon.name || 'Untitled'}".`,
@@ -273,21 +294,197 @@ export function autoTagSegments({
     }
   }
 
-  const index = buildTagSuggestionIndex({
-    tier,
-    currentSegments: allProjectSegments || segments,
-    currentSpeakers,
-    otherProjects,
-    activeProjectId,
-    lexicon: useLex && targetField ? lexicon : null,
-    lexiconField: targetField ? targetField.id : null,
-    includeCurrentProject,
-    includeOtherProjects,
-    includeLexicon: Boolean(useLex && targetField),
+  const tierKey = String(tier.id);
+  const hasLookupSources = Boolean(
+    (useLex && targetField) || includeCurrentProject || includeOtherProjects,
+  );
+
+  // Prepare per-segment mutable working state for multi-pass fixed-point convergence
+  const MAX_PASSES = 6;
+  const segStates = segments.map((seg) => {
+    const words = tokenizeWords(seg?.text, tier.splitters);
+    const origAnn =
+      words.length > 0
+        ? getWordAnnotations(seg, tier.id, words.length).map((a) =>
+            a != null ? String(a).trim() : '',
+          )
+        : [];
+    const locked = origAnn.map((v) => Boolean(v) && !overwrite);
+    // In Overwrite mode, start Pass 1 clean so stale pre-overwrite tags aren't clamped
+    const curAnn = overwrite ? new Array(words.length).fill('') : [...origAnn];
+    const matchedSource = new Array(words.length).fill(null);
+    return {
+      seg,
+      words,
+      origAnn,
+      locked,
+      curAnn,
+      matchedSource,
+    };
   });
 
-  const tierKey = String(tier.id);
+  const targetStateById = new Map();
+  for (const st of segStates) {
+    if (st.seg?.id != null) targetStateById.set(st.seg.id, st);
+  }
 
+  const buildCurrentCorpusSegments = (passIdx) => {
+    const baseList = allProjectSegments || segments;
+    return baseList.map((s) => {
+      const st = s?.id != null ? targetStateById.get(s.id) : null;
+      if (!st) return s;
+      // On Pass 0 in Overwrite mode, if Current Project is enabled and no external
+      // lexicon/CRF/cross-project source exists, still allow reading origAnn once
+      // so Overwrite with Current Project alone doesn't wipe its own memory.
+      if (
+        passIdx === 0 &&
+        overwrite &&
+        includeCurrentProject &&
+        !(useLex && targetField) &&
+        !includeOtherProjects &&
+        !useCrf
+      ) {
+        return s;
+      }
+      return {
+        ...s,
+        subTexts: {
+          ...(s.subTexts || {}),
+          [tierKey]: st.curAnn,
+        },
+      };
+    });
+  };
+
+  let cachedIndex = null;
+  const seenSnapshots = new Set();
+  let passesCount = 0;
+
+  for (let pass = 0; pass < MAX_PASSES; pass++) {
+    // Build index on Pass 0, and rebuild on subsequent passes if Current Project is an active source
+    if (pass === 0 || includeCurrentProject) {
+      cachedIndex = buildTagSuggestionIndex({
+        tier,
+        currentSegments: buildCurrentCorpusSegments(pass),
+        currentSpeakers,
+        otherProjects,
+        activeProjectId,
+        lexicon: useLex && targetField ? lexicon : null,
+        lexiconField: targetField ? targetField.id : null,
+        includeCurrentProject,
+        includeOtherProjects,
+        includeLexicon: Boolean(useLex && targetField),
+      });
+    }
+
+    let changesInPass = 0;
+
+    for (let sIdx = 0; sIdx < segStates.length; sIdx++) {
+      const st = segStates[sIdx];
+      const { seg, words, locked, curAnn, matchedSource } = st;
+      if (words.length === 0) continue;
+
+      // Unified probabilistic sequence inference (Type-Constrained CRF or Dirichlet HMM)
+      let segInfer = inferSegmentTagPosteriors({
+        index: hasLookupSources ? cachedIndex : null,
+        compiledCrf,
+        rawWords: words,
+        clampedTags: curAnn.some(Boolean) ? curAnn : null,
+        segmentText: seg.text || '',
+        splitters: tier.splitters,
+        useContext,
+        useFuzzy,
+        useTypeConstraints: true,
+      });
+
+      for (let i = 0; i < words.length; i++) {
+        if (locked[i]) continue;
+
+        const prevVal = curAnn[i];
+
+        // On Pass > 0 in Fill-Untagged-Only mode, already-filled tags stay anchored
+        // (unless Overwrite mode is active, where unlocked slots can refine if context updated)
+        if (!overwrite && prevVal) continue;
+
+        let activeInfer = segInfer;
+
+        // If refining an already-filled slot during Overwrite Pass > 0, unclamp position `i`
+        // (and subtract its own occurrence from Current Project counts) while keeping `j !== i` clamped
+        if (prevVal && pass > 0) {
+          const clampedOthers = curAnn.map((v, idx) => (idx === i ? '' : v));
+          activeInfer = inferSegmentTagPosteriors({
+            index: hasLookupSources ? cachedIndex : null,
+            compiledCrf,
+            rawWords: words,
+            clampedTags: clampedOthers.some(Boolean) ? clampedOthers : null,
+            segmentText: seg.text || '',
+            splitters: tier.splitters,
+            useContext,
+            useFuzzy,
+            useTypeConstraints: true,
+            selfIndex: includeCurrentProject ? i : -1,
+            selfCurrentTag: includeCurrentProject ? prevVal : '',
+          });
+        }
+
+        const predTag = activeInfer.predictedTags?.[i] || '';
+        const prob = activeInfer.confidences?.[i] || 0;
+        const ev = activeInfer.evidence?.[i] || null;
+
+        let candidateSource = null;
+        if (ev && (ev.primarySource === 'exact' || ev.primarySource === 'lexicon')) {
+          candidateSource = 'exact';
+        } else if (ev && ev.primarySource === 'fuzzy') {
+          if (useFuzzy) candidateSource = 'fuzzy';
+        } else if (useCrf) {
+          candidateSource = 'crf';
+        } else if (useContextFallback && useContext) {
+          candidateSource = 'context';
+        }
+
+        let chosenTag = null;
+        let chosenSource = null;
+        if (candidateSource && predTag && prob >= effectiveMinConfidence) {
+          chosenTag = predTag;
+          chosenSource = candidateSource;
+        }
+
+        if (chosenTag && chosenTag !== prevVal) {
+          curAnn[i] = chosenTag;
+          matchedSource[i] = chosenSource;
+          changesInPass++;
+
+          // Re-run clamped sequence inference so subsequent tokens in the SAME pass
+          // immediately benefit from this newly anchored tag
+          if (i < words.length - 1) {
+            segInfer = inferSegmentTagPosteriors({
+              index: hasLookupSources ? cachedIndex : null,
+              compiledCrf,
+              rawWords: words,
+              clampedTags: curAnn,
+              segmentText: seg.text || '',
+              splitters: tier.splitters,
+              useContext,
+              useFuzzy,
+              useTypeConstraints: true,
+            });
+          }
+        } else if (chosenTag && chosenTag === prevVal && !matchedSource[i]) {
+          matchedSource[i] = chosenSource;
+        }
+      }
+    }
+
+    passesCount = pass + 1;
+    if (changesInPass === 0) break;
+
+    // Cycle detection safeguard for Overwrite mode
+    const stateSig = segStates.map((st) => st.curAnn.join('\u0001')).join('\u0002');
+    if (seenSnapshots.has(stateSig)) break;
+    seenSnapshots.add(stateSig);
+  }
+
+  // Finalize updatedSegments and compute exact non-duplicated summary stats
   let totalWords = 0;
   let newlyTaggedCount = 0;
   let alreadyTaggedCount = 0;
@@ -296,70 +493,28 @@ export function autoTagSegments({
   let exactMatchedCount = 0;
   let fuzzyMatchedCount = 0;
   let contextMatchedCount = 0;
+  let crfMatchedCount = 0;
 
-  const updatedSegments = segments.map((seg) => {
-    const words = tokenizeWords(seg.text, tier.splitters);
+  const updatedSegments = segStates.map((st) => {
+    const { seg, words, origAnn, locked, curAnn, matchedSource } = st;
     if (words.length === 0) return seg;
 
     totalWords += words.length;
-    const existing = getWordAnnotations(seg, tier.id, words.length);
-    const nextAnn = [...existing];
     let segChanged = false;
 
     for (let i = 0; i < words.length; i++) {
-      const w = words[i];
-      const curVal = nextAnn[i] != null ? String(nextAnn[i]).trim() : '';
-
-      if (curVal && !overwrite) {
+      if (curAnn[i] !== origAnn[i]) {
+        segChanged = true;
+      }
+      if (locked[i]) {
         alreadyTaggedCount++;
-        continue;
-      }
-
-      const ranked = getRankedTagSuggestions(
-        index,
-        {
-          word: w,
-          prevWord: i > 0 ? words[i - 1] : '',
-          nextWord: i < words.length - 1 ? words[i + 1] : '',
-          prevTag: i > 0 ? nextAnn[i - 1] || '' : '',
-          prev2Tag: i > 1 ? nextAnn[i - 2] || '' : '',
-          nextTag: i < words.length - 1 ? nextAnn[i + 1] || '' : '',
-          currentTag: curVal,
-          isFirst: i === 0,
-          isSecond: i === 1,
-          isLast: i === words.length - 1,
-        },
-        {
-          limit: 1,
-          useContext,
-          useFuzzy,
-          includeAllowedFallback: false,
-          excludeExactQueryMatch: false,
-        },
-      );
-
-      const best = ranked[0] || null;
-      let chosenTag = null;
-
-      if (best) {
-        if (best.source === 'exact' || best.source === 'lexicon') {
-          chosenTag = best.value;
-          exactMatchedCount++;
-        } else if (best.source === 'fuzzy' && useFuzzy) {
-          chosenTag = best.value;
-          fuzzyMatchedCount++;
-        } else if (best.source === 'context' && useContextFallback) {
-          chosenTag = best.value;
-          contextMatchedCount++;
-        }
-      }
-
-      if (chosenTag) {
-        if (chosenTag !== curVal) {
-          nextAnn[i] = chosenTag;
-          segChanged = true;
-        }
+      } else if (curAnn[i]) {
         newlyTaggedCount++;
+        const src = matchedSource[i];
+        if (src === 'exact') exactMatchedCount++;
+        else if (src === 'fuzzy') fuzzyMatchedCount++;
+        else if (src === 'crf') crfMatchedCount++;
+        else if (src === 'context') contextMatchedCount++;
       } else {
         unmatchedCount++;
       }
@@ -371,7 +526,7 @@ export function autoTagSegments({
         ...seg,
         subTexts: {
           ...(seg.subTexts || {}),
-          [tierKey]: nextAnn,
+          [tierKey]: curAnn,
         },
       };
     }
@@ -392,6 +547,8 @@ export function autoTagSegments({
       exactMatchedCount,
       fuzzyMatchedCount,
       contextMatchedCount,
+      crfMatchedCount,
+      passesCount,
     },
   };
 }

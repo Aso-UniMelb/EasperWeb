@@ -178,7 +178,7 @@ class TranscriptState {
   // Transcript view mode: 'segments' | 'chunks' | 'plain' | 'stats'
   transcriptView = $state('segments');
 
-  // Active automation panel drawer: 'segmentation' | 'recognition' | 'tagging' | 'find-replace' | 'validation' | 'word-tag-list' | null
+  // Active automation panel drawer: 'segmentation' | 'recognition' | 'morpheme-segmentation' | 'tagging' | 'find-replace' | 'validation' | 'word-tag-list' | null
   activeDrawer = $state(null);
 
   toggleDrawer(name) {

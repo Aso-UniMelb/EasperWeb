@@ -603,6 +603,7 @@
         lexicon,
         splitters,
         lexiconField,
+        taggerModelId: t.taggerModelId || '',
       });
     }
 

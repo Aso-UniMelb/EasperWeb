@@ -23,6 +23,8 @@ export const DEFAULT_ALLOWED_TAGS = [
   '<gasp>',
   '<int>',
   '<unk>',
+  '<no-speech>',
+  '<affirmation>'
 ];
 
 export const ACRONYM_MODES = {

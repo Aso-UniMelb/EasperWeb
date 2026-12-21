@@ -221,7 +221,7 @@ export function isLexiconValueValid(value, lexicon) {
   return false;
 }
 
-export const DEFAULT_SPLITTERS = '- =';
+export const DEFAULT_SPLITTERS = '- = <overlap> ((? ))';
 
 /**
  * Escapes special regular expression characters in a string.
@@ -371,6 +371,11 @@ export function normalizeSubTiers(raw, { sort = true } = {}) {
         ? String(item.annotator).trim()
         : '';
 
+    const taggerModelId =
+      typeof item === 'object' && item.taggerModelId != null
+        ? String(item.taggerModelId).trim()
+        : '';
+
     out.push({
       id,
       name: name || `Sub-tier ${id}`,
@@ -381,6 +386,7 @@ export function normalizeSubTiers(raw, { sort = true } = {}) {
       splitters,
       lexiconField,
       annotator,
+      taggerModelId,
     });
   }
 
@@ -507,6 +513,7 @@ export function buildColumns(
       splitters: DEFAULT_SPLITTERS,
       lexiconField: '',
       annotator: '',
+      taggerModelId: '',
     },
     ...normalizeSubTiers(subTiers).map((t) => ({
       key: String(t.id),
@@ -518,6 +525,7 @@ export function buildColumns(
       splitters: t.splitters ?? DEFAULT_SPLITTERS,
       lexiconField: t.lexiconField || '',
       annotator: t.annotator || '',
+      taggerModelId: t.taggerModelId || '',
       isMain: false,
     })),
   ];

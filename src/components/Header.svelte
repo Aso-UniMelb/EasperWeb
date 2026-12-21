@@ -24,6 +24,8 @@
   let exportMenuContainer = $state(null);
   let isAutomationMenuOpen = $state(false);
   let automationMenuContainer = $state(null);
+  const showMorphemeSegmentation = false; // Hidden from Automation Menu for now
+  const showAutoTagging = true;
 
   const validationRules = $derived(
     projectState.activeProject?.validationRules || null,
@@ -663,29 +665,57 @@
               </div>
             </button>
 
-            <!-- Auto Tagging -->
-            <button
-              type="button"
-              class="automation-menu-item {transcriptState.activeDrawer ===
-              'tagging'
-                ? 'active-item'
-                : ''}"
-              role="menuitem"
-              onclick={() => selectAutomationTool('tagging')}
-              title="Automatically annotate word tokens from project lexicons"
-            >
-              <div class="item-icon-box icon-tagging">
-                <i class="fa-solid fa-tags"></i>
-              </div>
-              <div class="item-text-box">
-                <div class="item-title-row">
-                  <span class="item-title">Auto Tagging</span>
-                  {#if transcriptState.activeDrawer === 'tagging'}
-                    <span class="item-status-pill">Active</span>
-                  {/if}
+            <!-- Morpheme Segmentation (hidden for now) -->
+            {#if showMorphemeSegmentation}
+              <button
+                type="button"
+                class="automation-menu-item {transcriptState.activeDrawer ===
+                'morpheme-segmentation'
+                  ? 'active-item'
+                  : ''}"
+                role="menuitem"
+                onclick={() => selectAutomationTool('morpheme-segmentation')}
+                title="Unsupervised morpheme segmentation using Morfessor 2.0"
+              >
+                <div class="item-icon-box icon-morpheme">
+                  <i class="fa-solid fa-puzzle-piece"></i>
                 </div>
-              </div>
-            </button>
+                <div class="item-text-box">
+                  <div class="item-title-row">
+                    <span class="item-title">Morpheme Segmentation</span>
+                    {#if transcriptState.activeDrawer === 'morpheme-segmentation'}
+                      <span class="item-status-pill">Active</span>
+                    {/if}
+                  </div>
+                </div>
+              </button>
+            {/if}
+
+            <!-- Auto Tagging (hidden for now) -->
+            {#if showAutoTagging}
+              <button
+                type="button"
+                class="automation-menu-item {transcriptState.activeDrawer ===
+                'tagging'
+                  ? 'active-item'
+                  : ''}"
+                role="menuitem"
+                onclick={() => selectAutomationTool('tagging')}
+                title="Automatically annotate word tokens from project lexicons"
+              >
+                <div class="item-icon-box icon-tagging">
+                  <i class="fa-solid fa-tags"></i>
+                </div>
+                <div class="item-text-box">
+                  <div class="item-title-row">
+                    <span class="item-title">Auto Tagging</span>
+                    {#if transcriptState.activeDrawer === 'tagging'}
+                      <span class="item-status-pill">Active</span>
+                    {/if}
+                  </div>
+                </div>
+              </button>
+            {/if}
 
             <!-- Find & Replace -->
             <button

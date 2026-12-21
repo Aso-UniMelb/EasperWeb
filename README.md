@@ -86,6 +86,7 @@ Detailed architecture specifications, tuning parameters, and integration guides 
 | **Models & Runtimes** | [Model Management & Compute Runtimes](docs/models-and-runtimes.md) | Whistle WASM (`cactus-needle`) & Whisper (WebGPU vs. WASM SIMD) backends, hybrid Q4/INT8 quantization, local folder loading, and offline storage. |
 | **ELAN & Sub-Tiers** | [ELAN Integration, Sub-Tiers & Exports](docs/elan-and-subtiers.md) | Direct `.eaf` project import, stereotype-driven sub-tier mapping, word/morpheme & sentence sub-tiers, and export formats. |
 | **Lexicons & Spellcheck** | [Lexicon Manager, Hunspell & Auto-Tagging](docs/lexicon-and-spellcheck.md) | Customizable project lexicons, `.tsv` import/export, real-time Hunspell WASM spellchecking, and word sub-tier auto-tagging. |
+| **CRF Tagger & Smart Tagging** | [CRF Tagger, Smart Suggestions & Auto-Tagging](docs/crf-and-auto-tagging.md) | Incremental Linear-Chain CRF architecture, shareable `.tagger.json` models, SymSpell distance-1 fuzzy matching, and hybrid auto-tagging interplay. |
 
 ---
 

@@ -1763,6 +1763,11 @@ progress {
   color: #7c3aed;
 }
 
+.item-icon-box.icon-morpheme {
+  background: rgba(99, 102, 241, 0.12);
+  color: #4f46e5;
+}
+
 .item-icon-box.icon-tagging {
   background: rgba(16, 185, 129, 0.12);
   color: #059669;
@@ -6671,6 +6676,11 @@ code {
 [data-theme='dark'] .item-icon-box.icon-recognition {
   background: rgba(167, 139, 250, 0.2);
   color: #c084fc;
+}
+
+[data-theme='dark'] .item-icon-box.icon-morpheme {
+  background: rgba(129, 140, 248, 0.22);
+  color: #a5b4fc;
 }
 
 [data-theme='dark'] .item-icon-box.icon-tagging {
