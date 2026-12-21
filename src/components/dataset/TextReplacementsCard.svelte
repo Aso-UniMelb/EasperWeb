@@ -1,5 +1,13 @@
 <script>
   import { datasetState } from '../../state/datasetState.svelte.js';
+  import {
+    compileReplacementRules,
+    collectSelectedAnnotations,
+    computeRuleMatchStats,
+    buildRulePreviewSamples,
+  } from '../../utils/normalizationRules.js';
+
+  const PREVIEW_PAGE_SIZE = 50;
 
   let newFind = $state('');
   let newReplace = $state('');
@@ -9,13 +17,16 @@
   let importSuccessNotice = $state('');
   let searchQuery = $state('');
   let selectedRuleId = $state(null);
+  let previewLimit = $state(PREVIEW_PAGE_SIZE);
   let previewSectionEl = $state(null);
 
   function toggleRulePreview(ruleId) {
     if (selectedRuleId === ruleId) {
       selectedRuleId = null;
+      previewLimit = PREVIEW_PAGE_SIZE;
     } else {
       selectedRuleId = ruleId;
+      previewLimit = PREVIEW_PAGE_SIZE;
       setTimeout(() => {
         if (previewSectionEl) {
           previewSectionEl.scrollIntoView({
@@ -90,61 +101,35 @@
     dragOverRuleId = null;
   }
 
-  // Get text after applying all enabled rules that precede targetRuleId in pipeline order
-  function getTextBeforeRule(initialText, targetRuleId) {
-    let text = initialText || '';
-    for (const r of datasetState.replacementRules) {
-      if (r.id === targetRuleId) break;
-      if (r.enabled && r.find) {
-        try {
-          const pat = r.isRegex
-            ? new RegExp(r.find, 'g')
-            : new RegExp(escapeRegex(r.find), 'g');
-          text = text.replace(pat, r.replace ?? '');
-        } catch {}
-      }
-    }
-    return text;
-  }
+  // Flatten annotations from selected tiers once (recomputed only when files or tier selections change)
+  let selectedAnnotations = $derived(
+    collectSelectedAnnotations(
+      datasetState.pairedFiles,
+      datasetState.tierSelections,
+    ),
+  );
 
-  // Count occurrences of a specific pattern in loaded annotations (respecting pipeline order)
-  function countMatchesInAnnotations(rule) {
-    if (!rule.find) return 0;
-    try {
-      const pattern = rule.isRegex
-        ? new RegExp(rule.find, 'g')
-        : new RegExp(escapeRegex(rule.find), 'g');
-      let count = 0;
+  // Pre-compile all replacement rules once (recomputed only when rules change)
+  let compiledRules = $derived(
+    compileReplacementRules(datasetState.replacementRules),
+  );
 
-      for (const pair of datasetState.pairedFiles) {
-        const fileName = pair.eafFile.name;
-        const fileTiers = datasetState.tierSelections[fileName] || {};
-        if (pair.parsedEaf && pair.parsedEaf.tiers) {
-          for (const tier of pair.parsedEaf.tiers) {
-            if (fileTiers[tier.tierId]) {
-              for (const ann of tier.annotations || []) {
-                if (ann.text) {
-                  const textBefore = getTextBeforeRule(ann.text, rule.id);
-                  pattern.lastIndex = 0;
-                  const matches = textBefore.match(pattern);
-                  if (matches) {
-                    count += matches.length;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      return count;
-    } catch {
-      return 0;
-    }
-  }
+  let compiledRulesById = $derived(
+    new Map(compiledRules.map((cr) => [cr.id, cr])),
+  );
 
-  function escapeRegex(str) {
-    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
+  let addedFindLowerSet = $derived(
+    new Set(
+      datasetState.replacementRules.map((r) => (r.find || '').toLowerCase()),
+    ),
+  );
+
+  // Single-pass O(R * N) pipeline match statistics across all selected annotations
+  let ruleMatchStats = $derived(
+    computeRuleMatchStats(selectedAnnotations, compiledRules),
+  );
+
+  let totalActiveMatches = $derived(ruleMatchStats.totalActiveMatches);
 
   function handleAddRule() {
     const trimmed = newFind.trim();
@@ -198,119 +183,22 @@
   }
 
   // Live Annotation Sample Preview:
-  // If a specific rule is selected (via clicking its match badge), show ALL matching annotations for that transformation.
+  // If a specific rule is selected (via clicking its match badge), show paginated matching annotations.
   // Otherwise, show up to 6 sample annotations across all active rules.
-  let previewSamples = $derived.by(() => {
-    if (selectedRule) {
-      if (!selectedRule.find) return [];
+  let previewSamples = $derived(
+    buildRulePreviewSamples({
+      annotations: selectedAnnotations,
+      compiledRules,
+      selectedRuleId: selectedRule ? selectedRule.id : null,
+      lowercaseTranscripts: datasetState.lowercaseTranscripts,
+      maxGeneralSamples: 6,
+      maxRuleSamples: previewLimit,
+    }),
+  );
 
-      let pattern;
-      try {
-        pattern = selectedRule.isRegex
-          ? new RegExp(selectedRule.find, 'g')
-          : new RegExp(escapeRegex(selectedRule.find), 'g');
-      } catch {
-        return [];
-      }
-
-      const replacement = selectedRule.replace ?? '';
-      const samples = [];
-
-      for (const pair of datasetState.pairedFiles) {
-        const fileName = pair.eafFile.name;
-        const fileTiers = datasetState.tierSelections[fileName] || {};
-        if (pair.parsedEaf && pair.parsedEaf.tiers) {
-          for (const tier of pair.parsedEaf.tiers) {
-            if (fileTiers[tier.tierId]) {
-              for (const ann of tier.annotations || []) {
-                if (ann.text) {
-                  const textBefore = getTextBeforeRule(
-                    ann.text,
-                    selectedRule.id,
-                  );
-                  pattern.lastIndex = 0;
-                  if (pattern.test(textBefore)) {
-                    pattern.lastIndex = 0;
-                    let cleaned = textBefore.replace(pattern, replacement);
-                    pattern.lastIndex = 0;
-                    if (datasetState.lowercaseTranscripts) {
-                      cleaned = cleaned.toLowerCase();
-                    }
-                    samples.push({
-                      original: textBefore,
-                      cleaned: cleaned.trim(),
-                      tierId: tier.tierId,
-                      fileName,
-                    });
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      return samples;
-    }
-
-    const activeRules = datasetState.getNormalizationRulesData();
-    if (activeRules.length === 0) return [];
-
-    const compiled = activeRules.map((r) => ({
-      pattern: new RegExp(r.rawPattern, 'g'),
-      replacement: r.replacement,
-    }));
-
-    const samples = [];
-    for (const pair of datasetState.pairedFiles) {
-      const fileName = pair.eafFile.name;
-      const fileTiers = datasetState.tierSelections[fileName] || {};
-      if (pair.parsedEaf && pair.parsedEaf.tiers) {
-        for (const tier of pair.parsedEaf.tiers) {
-          if (fileTiers[tier.tierId]) {
-            for (const ann of tier.annotations || []) {
-              if (ann.text) {
-                let cleaned = ann.text;
-                let changed = false;
-                for (const rule of compiled) {
-                  if (rule.pattern.test(cleaned)) {
-                    cleaned = cleaned.replace(rule.pattern, rule.replacement);
-                    changed = true;
-                  }
-                }
-                if (datasetState.lowercaseTranscripts) {
-                  const lower = cleaned.toLowerCase();
-                  if (lower !== cleaned) {
-                    cleaned = lower;
-                    changed = true;
-                  }
-                }
-                if (changed && cleaned !== ann.text) {
-                  samples.push({
-                    original: ann.text,
-                    cleaned: cleaned.trim(),
-                    tierId: tier.tierId,
-                    fileName,
-                  });
-                  if (samples.length >= 6) return samples;
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    return samples;
-  });
-
-  let totalActiveMatches = $derived.by(() => {
-    let sum = 0;
-    for (const r of datasetState.replacementRules) {
-      if (r.enabled) {
-        sum += countMatchesInAnnotations(r);
-      }
-    }
-    return sum;
-  });
+  let selectedRuleTotalSamples = $derived(
+    selectedRule ? ruleMatchStats.sampleCounts.get(selectedRule.id) || 0 : 0,
+  );
 
   let filteredRules = $derived(
     datasetState.replacementRules.filter((r) => {
@@ -324,8 +212,6 @@
   );
 
   function proceedToReview() {
-    datasetState.startChecking();
-    datasetState.setTab('review');
     datasetState.hasVisitedReplacements = true;
     datasetState.startChecking('review');
   }
@@ -442,8 +328,8 @@
 
       <div class="tokens-chip-cloud">
         {#each detectedTokens as dt}
-          {@const isAlreadyAdded = datasetState.replacementRules.some(
-            (r) => r.find.toLowerCase() === dt.token.toLowerCase(),
+          {@const isAlreadyAdded = addedFindLowerSet.has(
+            dt.token.toLowerCase(),
           )}
           <button
             type="button"
@@ -471,9 +357,7 @@
     <span class="presets-label">Quick Presets:</span>
     <div class="presets-pills">
       {#each COMMON_PRESETS as preset}
-        {@const isAdded = datasetState.replacementRules.some(
-          (r) => r.find.toLowerCase() === preset.find.toLowerCase(),
-        )}
+        {@const isAdded = addedFindLowerSet.has(preset.find.toLowerCase())}
         <button
           type="button"
           class="preset-pill {isAdded ? 'preset-added' : ''}"
@@ -615,10 +499,9 @@
         </thead>
         <tbody>
           {#each filteredRules as rule (rule.id)}
-            {@const actualIndex = datasetState.replacementRules.findIndex(
-              (r) => r.id === rule.id,
-            )}
-            {@const matches = countMatchesInAnnotations(rule)}
+            {@const compiledRule = compiledRulesById.get(rule.id)}
+            {@const actualIndex = compiledRule ? compiledRule.index : 0}
+            {@const matches = ruleMatchStats.matchCounts.get(rule.id) || 0}
             <tr
               class="{!rule.enabled ? 'row-disabled' : ''} {draggedRuleId ===
               rule.id
@@ -699,7 +582,15 @@
               </td>
 
               <td class="td-matches">
-                {#if matches > 0}
+                {#if compiledRule?.invalidRegex}
+                  <span
+                    class="match-badge match-invalid"
+                    title="Invalid Regular Expression syntax"
+                  >
+                    <i class="fa-solid fa-triangle-exclamation"></i>
+                    <span>Invalid regex</span>
+                  </span>
+                {:else if matches > 0}
                   <button
                     type="button"
                     class="match-badge match-found clickable {selectedRuleId ===
@@ -708,8 +599,8 @@
                       : ''}"
                     onclick={() => toggleRulePreview(rule.id)}
                     title={selectedRuleId === rule.id
-                      ? 'Currently showing all samples for this transformation below. Click to reset.'
-                      : `Click to show all ${matches} samples of this transformation in the preview below`}
+                      ? 'Currently showing samples for this transformation below. Click to reset.'
+                      : `Click to preview samples of this transformation (${matches} matches)`}
                   >
                     <i
                       class="fa-solid {selectedRuleId === rule.id
@@ -802,8 +693,12 @@
               <code>{selectedRule.replace || '(deleted)'}</code>
             </span>
             <span class="preview-count-badge">
-              All {previewSamples.length}
-              {previewSamples.length === 1 ? 'sample' : 'samples'}
+              {#if selectedRuleTotalSamples > previewSamples.length}
+                Showing {previewSamples.length} of {selectedRuleTotalSamples} samples
+              {:else}
+                All {previewSamples.length}
+                {previewSamples.length === 1 ? 'sample' : 'samples'}
+              {/if}
             </span>
           {:else}
             <span class="preview-badge">Sample from loaded annotations</span>
@@ -814,7 +709,10 @@
           <button
             type="button"
             class="btn-reset-preview"
-            onclick={() => (selectedRuleId = null)}
+            onclick={() => {
+              selectedRuleId = null;
+              previewLimit = PREVIEW_PAGE_SIZE;
+            }}
             title="Clear filter and show general preview"
           >
             <i class="fa-solid fa-xmark"></i> Show General Preview
@@ -850,6 +748,29 @@
             </div>
           {/each}
         </div>
+        {#if selectedRule && selectedRuleTotalSamples > previewSamples.length}
+          {@const remainingSamples =
+            selectedRuleTotalSamples - previewSamples.length}
+          <div class="preview-pagination-bar">
+            <button
+              type="button"
+              class="btn-action-outline"
+              onclick={() => (previewLimit += PREVIEW_PAGE_SIZE)}
+            >
+              <i class="fa-solid fa-angles-down"></i>
+              Show {Math.min(PREVIEW_PAGE_SIZE, remainingSamples)} more
+            </button>
+            {#if remainingSamples > PREVIEW_PAGE_SIZE}
+              <button
+                type="button"
+                class="btn-action-outline"
+                onclick={() => (previewLimit = selectedRuleTotalSamples)}
+              >
+                Show all ({selectedRuleTotalSamples})
+              </button>
+            {/if}
+          </div>
+        {/if}
       {:else}
         <div class="preview-empty-match">
           <i class="fa-solid fa-circle-info"></i>
@@ -892,8 +813,6 @@
       disabled={datasetState.isChecking}
       title="Apply rules and review dataset metrics"
     >
-      <span>Next: Review Dataset</span>
-      <i class="fa-solid fa-arrow-right"></i>
       {#if datasetState.isChecking}
         <i class="fa-solid fa-spinner fa-spin"></i>
         <span>Applying &amp; Reviewing...</span>
@@ -1810,6 +1729,31 @@
     max-height: 480px;
     overflow-y: auto;
     padding-right: 4px;
+  }
+
+  .preview-pagination-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-color, #e2e8f0);
+  }
+
+  .match-invalid {
+    background: #fef2f2;
+    color: #dc2626;
+    border: 1px solid #fecaca;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  :global([data-theme='dark']) .match-invalid {
+    background: rgba(220, 38, 38, 0.15);
+    color: #fca5a5;
+    border-color: rgba(220, 38, 38, 0.35);
   }
 
   .sample-num {

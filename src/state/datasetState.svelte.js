@@ -543,13 +543,22 @@ class DatasetState {
     const activeRules = (this.replacementRules || []).filter(
       (r) => r.enabled && r.find,
     );
-    return activeRules.map((r) => {
+    const validRules = [];
+    for (const r of activeRules) {
       const rawPattern = r.isRegex ? r.find : escapeRegex(r.find);
-      return {
+      if (r.isRegex) {
+        try {
+          new RegExp(rawPattern, 'g');
+        } catch {
+          continue;
+        }
+      }
+      validRules.push({
         rawPattern,
         replacement: r.replace ?? '',
-      };
-    });
+      });
+    }
+    return validRules;
   }
 
   getDetectedSpecialTokens() {
