@@ -5,6 +5,7 @@
   import { audioState } from './state/audioState.svelte.js';
   import { transcriptState } from './state/transcriptState.svelte.js';
   import { projectState } from './state/projectState.svelte.js';
+  import { workspaceState } from './state/workspaceState.svelte.js';
   import { router } from './services/router.svelte.js';
 
   import HomePage from './pages/HomePage.svelte';
@@ -136,7 +137,9 @@
 
     initWorker();
 
-    projectState.init();
+    projectState.init().then(() => {
+      workspaceState.init();
+    });
     modelState.init();
     transcriptState.onSegmentsChange = () => {
       projectState.saveCurrentProjectDebounced();

@@ -11,6 +11,7 @@
     scanAllSegmentsValidation,
     isValidationActive,
   } from '../utils/segmentValidator.js';
+  import WorkspaceBackupMenu from './common/WorkspaceBackupMenu.svelte';
 
   // The transcriber studio is the one view that trades the tab bar for project controls
   let isStudio = $derived(
@@ -881,6 +882,8 @@
   {/if}
 
   <div class="header-badges">
+    <WorkspaceBackupMenu />
+
     <!-- Mobile Drawer Menu Toggle -->
     <button
       type="button"

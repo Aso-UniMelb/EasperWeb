@@ -5,7 +5,7 @@
  */
 
 const DB_NAME = 'easper_db';
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 const STORE_PROJECTS = 'projects';
 const STORE_AUDIO = 'audio';
 const STORE_MODELS = 'asr_models';
@@ -13,8 +13,33 @@ const STORE_MODEL_FILES = 'asr_model_files';
 const STORE_LEXICONS = 'lexicons';
 const STORE_TAGGER_MODELS = 'tagger_models';
 const STORE_MORFESSOR_MODELS = 'morfessor_models';
+const STORE_WORKSPACE = 'workspace_settings';
 
 let dbInstance = null;
+const mutationListeners = new Set();
+
+/**
+ * Registers a listener notified whenever user data (projects, audio, lexicons,
+ * or trained models) is saved or deleted via IndexedDB.
+ *
+ * @param {(event: { store: string, action: 'save' | 'delete', id: string }) => void} listener
+ * @returns {() => void} Unsubscribe callback
+ */
+export function onDbMutation(listener) {
+  mutationListeners.add(listener);
+  return () => mutationListeners.delete(listener);
+}
+
+function emitDbMutation(store, action, id, options) {
+  if (options?.skipSyncNotify) return;
+  for (const listener of mutationListeners) {
+    try {
+      listener({ store, action, id });
+    } catch (err) {
+      console.warn('[IndexedDB] Mutation listener error:', err);
+    }
+  }
+}
 
 /**
  * Initializes and opens the IndexedDB database instance.
@@ -52,6 +77,9 @@ export function openDB() {
       if (!db.objectStoreNames.contains(STORE_MORFESSOR_MODELS)) {
         const morfessorStore = db.createObjectStore(STORE_MORFESSOR_MODELS, { keyPath: 'id' });
         morfessorStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_WORKSPACE)) {
+        db.createObjectStore(STORE_WORKSPACE, { keyPath: 'key' });
       }
     };
 
@@ -140,18 +168,23 @@ export async function getProjectAudioBlob(projectId) {
  * @param {Object} projectData
  * @returns {Promise<Object>}
  */
-export async function saveProject(projectData) {
+export async function saveProject(projectData, options = {}) {
   const db = await openDB();
   // Unwrap any reactive Proxies to prevent DataCloneError in IndexedDB
   const cleanDoc = JSON.parse(JSON.stringify(projectData));
-  cleanDoc.updatedAt = new Date().toISOString();
+  if (!options.preserveUpdatedAt || !cleanDoc.updatedAt) {
+    cleanDoc.updatedAt = new Date().toISOString();
+  }
 
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_PROJECTS], 'readwrite');
     const store = transaction.objectStore(STORE_PROJECTS);
     const request = store.put(cleanDoc);
 
-    request.onsuccess = () => resolve(cleanDoc);
+    request.onsuccess = () => {
+      emitDbMutation(STORE_PROJECTS, 'save', cleanDoc.id, options);
+      resolve(cleanDoc);
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -160,9 +193,10 @@ export async function saveProject(projectData) {
  * Saves the converted 16kHz mono WAV audio Blob in the STORE_AUDIO store.
  * @param {string} projectId
  * @param {Blob} audioBlob
+ * @param {Object} [options]
  * @returns {Promise<void>}
  */
-export async function saveProjectAudioBlob(projectId, audioBlob) {
+export async function saveProjectAudioBlob(projectId, audioBlob, options = {}) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_AUDIO], 'readwrite');
@@ -177,7 +211,10 @@ export async function saveProjectAudioBlob(projectId, audioBlob) {
     };
     const request = store.put(record);
 
-    request.onsuccess = () => resolve();
+    request.onsuccess = () => {
+      emitDbMutation(STORE_AUDIO, 'save', projectId, options);
+      resolve();
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -185,9 +222,10 @@ export async function saveProjectAudioBlob(projectId, audioBlob) {
 /**
  * Deletes a project and its associated audio Blob from IndexedDB.
  * @param {string} projectId
+ * @param {Object} [options]
  * @returns {Promise<void>}
  */
-export async function deleteProject(projectId) {
+export async function deleteProject(projectId, options = {}) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_PROJECTS, STORE_AUDIO], 'readwrite');
@@ -197,7 +235,10 @@ export async function deleteProject(projectId) {
     projectStore.delete(projectId);
     audioStore.delete(projectId);
 
-    transaction.oncomplete = () => resolve();
+    transaction.oncomplete = () => {
+      emitDbMutation(STORE_PROJECTS, 'delete', projectId, options);
+      resolve();
+    };
     transaction.onerror = () => reject(transaction.error);
   });
 }
@@ -349,18 +390,23 @@ export async function getLexicon(id) {
  * @param {Object} lexiconData
  * @returns {Promise<Object>}
  */
-export async function saveLexicon(lexiconData) {
+export async function saveLexicon(lexiconData, options = {}) {
   const db = await openDB();
   // Unwrap any reactive Proxies to prevent DataCloneError in IndexedDB
   const cleanDoc = JSON.parse(JSON.stringify(lexiconData));
-  cleanDoc.updatedAt = new Date().toISOString();
+  if (!options.preserveUpdatedAt || !cleanDoc.updatedAt) {
+    cleanDoc.updatedAt = new Date().toISOString();
+  }
 
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_LEXICONS], 'readwrite');
     const store = transaction.objectStore(STORE_LEXICONS);
     const request = store.put(cleanDoc);
 
-    request.onsuccess = () => resolve(cleanDoc);
+    request.onsuccess = () => {
+      emitDbMutation(STORE_LEXICONS, 'save', cleanDoc.id, options);
+      resolve(cleanDoc);
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -368,16 +414,20 @@ export async function saveLexicon(lexiconData) {
 /**
  * Deletes a lexicon from IndexedDB.
  * @param {string} id
+ * @param {Object} [options]
  * @returns {Promise<boolean>}
  */
-export async function deleteLexicon(id) {
+export async function deleteLexicon(id, options = {}) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_LEXICONS], 'readwrite');
     const store = transaction.objectStore(STORE_LEXICONS);
     store.delete(id);
 
-    transaction.oncomplete = () => resolve(true);
+    transaction.oncomplete = () => {
+      emitDbMutation(STORE_LEXICONS, 'delete', id, options);
+      resolve(true);
+    };
     transaction.onerror = () => reject(transaction.error);
   });
 }
@@ -407,17 +457,22 @@ export async function getAllTaggerModels() {
  * @param {Object} modelData
  * @returns {Promise<Object>}
  */
-export async function saveTaggerModel(modelData) {
+export async function saveTaggerModel(modelData, options = {}) {
   const db = await openDB();
   const cleanDoc = JSON.parse(JSON.stringify(modelData));
-  cleanDoc.updatedAt = new Date().toISOString();
+  if (!options.preserveUpdatedAt || !cleanDoc.updatedAt) {
+    cleanDoc.updatedAt = new Date().toISOString();
+  }
 
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_TAGGER_MODELS], 'readwrite');
     const store = transaction.objectStore(STORE_TAGGER_MODELS);
     const request = store.put(cleanDoc);
 
-    request.onsuccess = () => resolve(cleanDoc);
+    request.onsuccess = () => {
+      emitDbMutation(STORE_TAGGER_MODELS, 'save', cleanDoc.id, options);
+      resolve(cleanDoc);
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -425,16 +480,20 @@ export async function saveTaggerModel(modelData) {
 /**
  * Deletes a CRF tagger model from IndexedDB.
  * @param {string} id
+ * @param {Object} [options]
  * @returns {Promise<boolean>}
  */
-export async function deleteTaggerModel(id) {
+export async function deleteTaggerModel(id, options = {}) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_TAGGER_MODELS], 'readwrite');
     const store = transaction.objectStore(STORE_TAGGER_MODELS);
     store.delete(id);
 
-    transaction.oncomplete = () => resolve(true);
+    transaction.oncomplete = () => {
+      emitDbMutation(STORE_TAGGER_MODELS, 'delete', id, options);
+      resolve(true);
+    };
     transaction.onerror = () => reject(transaction.error);
   });
 }
@@ -464,17 +523,22 @@ export async function getAllMorfessorModels() {
  * @param {Object} modelData
  * @returns {Promise<Object>}
  */
-export async function saveMorfessorModel(modelData) {
+export async function saveMorfessorModel(modelData, options = {}) {
   const db = await openDB();
   const cleanDoc = JSON.parse(JSON.stringify(modelData));
-  cleanDoc.updatedAt = new Date().toISOString();
+  if (!options.preserveUpdatedAt || !cleanDoc.updatedAt) {
+    cleanDoc.updatedAt = new Date().toISOString();
+  }
 
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_MORFESSOR_MODELS], 'readwrite');
     const store = transaction.objectStore(STORE_MORFESSOR_MODELS);
     const request = store.put(cleanDoc);
 
-    request.onsuccess = () => resolve(cleanDoc);
+    request.onsuccess = () => {
+      emitDbMutation(STORE_MORFESSOR_MODELS, 'save', cleanDoc.id, options);
+      resolve(cleanDoc);
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -482,17 +546,78 @@ export async function saveMorfessorModel(modelData) {
 /**
  * Deletes a Morfessor segmentation model from IndexedDB.
  * @param {string} id
+ * @param {Object} [options]
  * @returns {Promise<boolean>}
  */
-export async function deleteMorfessorModel(id) {
+export async function deleteMorfessorModel(id, options = {}) {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([STORE_MORFESSOR_MODELS], 'readwrite');
     const store = transaction.objectStore(STORE_MORFESSOR_MODELS);
     store.delete(id);
 
-    transaction.oncomplete = () => resolve(true);
+    transaction.oncomplete = () => {
+      emitDbMutation(STORE_MORFESSOR_MODELS, 'delete', id, options);
+      resolve(true);
+    };
     transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+/**
+ * Retrieves a workspace setting (including structured-cloneable FileSystemDirectoryHandle).
+ * @param {string} key
+ * @returns {Promise<any>}
+ */
+export async function getWorkspaceSetting(key) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_WORKSPACE], 'readonly');
+    const store = transaction.objectStore(STORE_WORKSPACE);
+    const request = store.get(key);
+
+    request.onsuccess = () => resolve(request.result ? request.result.value : null);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Saves a workspace setting directly without JSON serialization so native browser handles
+ * (such as FileSystemDirectoryHandle) remain intact.
+ * @param {string} key
+ * @param {any} value
+ * @returns {Promise<void>}
+ */
+export async function saveWorkspaceSetting(key, value) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_WORKSPACE], 'readwrite');
+    const store = transaction.objectStore(STORE_WORKSPACE);
+    const request = store.put({
+      key,
+      value,
+      updatedAt: new Date().toISOString(),
+    });
+
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/**
+ * Removes a workspace setting by key.
+ * @param {string} key
+ * @returns {Promise<void>}
+ */
+export async function deleteWorkspaceSetting(key) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_WORKSPACE], 'readwrite');
+    const store = transaction.objectStore(STORE_WORKSPACE);
+    const request = store.delete(key);
+
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
   });
 }
 

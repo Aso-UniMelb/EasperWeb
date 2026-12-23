@@ -27,6 +27,72 @@
   </div>
 
   <div class="updates-list">
+    <!-- December 23, 2026 -->
+    <section class="update-section">
+      <h2 class="update-date">
+        <span>December 23, 2026</span>
+        <span class="sub-app-badge badge-transcriber">
+          <i class="fa-solid fa-microphone"></i> Transcriber
+        </span>
+      </h2>
+      <ul class="update-bullets">
+        <li>
+          <strong>Local Workspace Folder (Auto-Save to Your Computer):</strong>
+          Added <strong>Choose Workspace Folder</strong> in the top header so
+          you can select a folder on your drive where Easper automatically saves
+          your projects (transcripts and 16 kHz WAV audio), lexicons, and
+          trained models locally—with <strong>no server upload</strong>. Keeps
+          your work safe even if browser data is cleared or the browser is
+          uninstalled, supports one-click <strong>Open Workspace Folder</strong>
+          recovery in a fresh browser, and includes
+          <strong>Save / Open Workspace (.zip)</strong> for browsers without
+          direct folder access (such as Firefox and Safari).
+        </li>
+      </ul>
+    </section>
+
+    <!-- December 21, 2026 -->
+    <section class="update-section">
+      <h2 class="update-date">
+        <span>December 21, 2026</span>
+        <span class="sub-app-badge badge-dataset">
+          <i class="fa-solid fa-database"></i> Dataset Builder
+        </span>
+      </h2>
+      <ul class="update-bullets">
+        <li>
+          <strong>Instant Clean &amp; Replace in Dataset Builder:</strong>
+          Eliminated UI lag in Step 5 (<em>Clean &amp; Replace Strings</em>)
+          when working with large multi-file ELAN datasets and Regular
+          Expression rules by pre-compiling patterns into a single-pass pipeline
+          counter, adding paginated rule previews, and flagging invalid regex
+          syntax inline.
+        </li>
+      </ul>
+    </section>
+
+    <!-- November 23, 2026 -->
+    <section class="update-section">
+      <h2 class="update-date">
+        <span>November 23, 2026</span>
+        <span class="sub-app-badge badge-transcriber">
+          <i class="fa-solid fa-microphone"></i> Transcriber
+        </span>
+      </h2>
+      <ul class="update-bullets">
+        <li>
+          <strong>CRF Auto-Tagging &amp; Ranked Tag Suggestions:</strong>
+          Added in-browser <strong>Linear-Chain CRF</strong> sequence tagging
+          and live context-aware tag suggestions for tokenised sub-tiers.
+          Combines surrounding word/morpheme context, active lexicon entries,
+          annotated project corpora, and <strong>SymSpell</strong> fuzzy
+          matching to rank suggestions with confidence scores while typing, run
+          batch auto-tagging with a minimum confidence threshold, and
+          train/share portable <code>.tagger.json</code> models.
+        </li>
+      </ul>
+    </section>
+
     <!-- November 21, 2026 -->
     <section class="update-section">
       <h2 class="update-date">

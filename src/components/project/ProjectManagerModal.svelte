@@ -1,5 +1,6 @@
 <script>
   import { projectState } from '../../state/projectState.svelte.js';
+  import { workspaceState } from '../../state/workspaceState.svelte.js';
   import { router } from '../../services/router.svelte.js';
   import { formatTimeSec } from '../../utils/formatters.js';
 
@@ -8,6 +9,15 @@
   let editTitle = $state('');
   let editTranscriber = $state('');
   let fileInputEl = $state(null);
+  let restoreZipInputEl = $state(null);
+
+  function handleRestoreZipSelected(e) {
+    const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
+    if (file) {
+      workspaceState.restoreBackupZip(file);
+    }
+  }
 
   function handleProjectFileSelected(e) {
     const file = e.target.files?.[0];
@@ -57,7 +67,10 @@
   }
 
   async function handleDeleteProject(proj) {
-    const confirmMsg = `Are you sure you want to delete project "${proj.title}"?\nThis will permanently remove the audio file and all its dialogue transcriptions from local storage.`;
+    const hasFolder = Boolean(workspaceState.folderName);
+    const confirmMsg = hasFolder
+      ? `Delete project "${proj.title}"?\nThis removes it from Easper and your workspace folder.`
+      : `Delete project "${proj.title}"?\nThis removes the audio and transcriptions from this browser.`;
     if (window.confirm(confirmMsg)) {
       await projectState.deleteProject(proj.id);
     }
@@ -148,18 +161,41 @@
             {:else}
               <h4>No projects yet</h4>
               <p>
-                Create your first project with an audio file to start
-                transcribing.
+                Create a new project or open an existing workspace folder on
+                your computer.
               </p>
-              <button
-                type="button"
-                class="btn-modal-primary"
-                onclick={handleCreateNew}
-                style="margin-top: 12px;"
-              >
-                <i class="fa-solid fa-plus"></i>
-                <span>Create New Project</span>
-              </button>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 12px;">
+                <button
+                  type="button"
+                  class="btn-modal-primary"
+                  onclick={handleCreateNew}
+                >
+                  <i class="fa-solid fa-plus"></i>
+                  <span>Create New Project</span>
+                </button>
+                {#if workspaceState.isSupported}
+                  <button
+                    type="button"
+                    class="btn-modal-secondary"
+                    onclick={() =>
+                      workspaceState.status === 'needs_permission'
+                        ? workspaceState.reconnectFolder()
+                        : workspaceState.chooseFolder()}
+                  >
+                    <i class="fa-solid fa-folder-open"></i>
+                    <span>Open Workspace Folder</span>
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="btn-modal-secondary"
+                    onclick={() => restoreZipInputEl?.click()}
+                  >
+                    <i class="fa-solid fa-folder-open"></i>
+                    <span>Open Workspace (.zip)</span>
+                  </button>
+                {/if}
+              </div>
             {/if}
           </div>
         {:else}
@@ -303,13 +339,56 @@
         {/if}
       </div>
 
+      <input
+        type="file"
+        accept=".zip,application/zip"
+        bind:this={restoreZipInputEl}
+        onchange={handleRestoreZipSelected}
+        style="display: none;"
+      />
+
       <div class="modal-footer">
         <div class="modal-footer-storage-note">
-          <i class="fa-solid fa-database"></i>
-          <span
-            >Stored persistently in browser IndexedDB (audio converted to 16kHz
-            mono WAV)</span
-          >
+          {#if workspaceState.status === 'synced'}
+            <i class="fa-solid fa-circle-check" style="color: #16a34a;"></i>
+            <span>Workspace folder: <strong>{workspaceState.folderName}</strong></span>
+          {:else if workspaceState.status === 'needs_permission'}
+            <i class="fa-solid fa-plug-circle-exclamation" style="color: #d97706;"></i>
+            <span>
+              Workspace folder paused —
+              <button
+                type="button"
+                class="btn-inline-backup"
+                onclick={() => workspaceState.reconnectFolder()}
+              >
+                Reconnect "{workspaceState.folderName}"
+              </button>
+            </span>
+          {:else if workspaceState.isSupported}
+            <i class="fa-solid fa-hard-drive"></i>
+            <span>
+              Browser storage only (no server upload) —
+              <button
+                type="button"
+                class="btn-inline-backup"
+                onclick={() => workspaceState.chooseFolder()}
+              >
+                Choose Workspace Folder
+              </button>
+            </span>
+          {:else}
+            <i class="fa-solid fa-hard-drive"></i>
+            <span>
+              Browser storage only (no server upload) —
+              <button
+                type="button"
+                class="btn-inline-backup"
+                onclick={() => workspaceState.downloadBackupZip()}
+              >
+                Save Workspace (.zip)
+              </button>
+            </span>
+          {/if}
         </div>
         <button
           type="button"
@@ -322,3 +401,17 @@
     </div>
   </div>
 {/if}
+
+<style>
+  .btn-inline-backup {
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin-left: 2px;
+    font-size: inherit;
+    font-weight: 600;
+    color: var(--primary-color, #0284c7);
+    cursor: pointer;
+    text-decoration: underline;
+  }
+</style>

@@ -14,6 +14,18 @@
   import LexiconTsvImportModal from './LexiconTsvImportModal.svelte';
   import NewLexiconModal from './NewLexiconModal.svelte';
   import LexiconHunspellModal from './LexiconHunspellModal.svelte';
+  import BackupWarningBanner from '../common/BackupWarningBanner.svelte';
+  import { workspaceState } from '../../state/workspaceState.svelte.js';
+
+  let restoreZipInputEl = $state(null);
+
+  function handleRestoreZipFile(e) {
+    const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
+    if (file) {
+      workspaceState.restoreBackupZip(file);
+    }
+  }
 
   // Route-derived active lexicon ID (from /lexicon/:id)
   let routeId = $derived(router.params?.id || null);
@@ -222,6 +234,19 @@
         </div>
       </div>
 
+      <BackupWarningBanner
+        hasItems={lexiconState.lexicons.length > 0}
+        itemLabel="lexicons"
+      />
+
+      <input
+        type="file"
+        accept=".zip,application/zip"
+        bind:this={restoreZipInputEl}
+        onchange={handleRestoreZipFile}
+        style="display: none;"
+      />
+
       {#if filteredLexicons.length === 0}
         <div class="starting-empty-state">
           <div class="empty-icon-wrap">
@@ -240,16 +265,42 @@
             </button>
           {:else}
             <h3>No lexicons yet</h3>
-            <p>Create your first lexicon to get started.</p>
-            <button
-              type="button"
-              class="btn-new-project-hero"
-              onclick={() => (lexiconState.isNewLexiconModalOpen = true)}
-              style="margin-top: 10px;"
-            >
-              <i class="fa-solid fa-plus"></i>
-              <span>Create Lexicon</span>
-            </button>
+            <p>
+              Create a new lexicon or open an existing workspace folder on your
+              computer.
+            </p>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 10px;">
+              <button
+                type="button"
+                class="btn-new-project-hero"
+                onclick={() => (lexiconState.isNewLexiconModalOpen = true)}
+              >
+                <i class="fa-solid fa-plus"></i>
+                <span>Create Lexicon</span>
+              </button>
+              {#if workspaceState.isSupported}
+                <button
+                  type="button"
+                  class="btn-modal-cancel"
+                  onclick={() =>
+                    workspaceState.status === 'needs_permission'
+                      ? workspaceState.reconnectFolder()
+                      : workspaceState.chooseFolder()}
+                >
+                  <i class="fa-solid fa-folder-open"></i>
+                  <span>Open Workspace Folder</span>
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="btn-modal-cancel"
+                  onclick={() => restoreZipInputEl?.click()}
+                >
+                  <i class="fa-solid fa-folder-open"></i>
+                  <span>Open Workspace (.zip)</span>
+                </button>
+              {/if}
+            </div>
           {/if}
         </div>
       {:else}

@@ -2,11 +2,13 @@
   import { onMount } from 'svelte';
   import { appState } from '../state/appState.svelte.js';
   import { projectState } from '../state/projectState.svelte.js';
+  import { workspaceState } from '../state/workspaceState.svelte.js';
   import { router } from '../services/router.svelte.js';
   import { formatTimeSec } from '../utils/formatters.js';
   import Header from '../components/Header.svelte';
   import AudioElement from '../components/AudioElement.svelte';
   import TranscriptCard from '../components/main/TranscriptCard.svelte';
+  import BackupWarningBanner from '../components/common/BackupWarningBanner.svelte';
 
   let { projectId = null, onWorkerReset } = $props();
 
@@ -18,6 +20,15 @@
   let sortField = $state('updatedAt'); // 'title' | 'duration' | 'segments' | 'updatedAt'
   let sortDir = $state('desc'); // 'asc' | 'desc'
   let openFileInputEl = $state(null);
+  let restoreZipInputEl = $state(null);
+
+  function handleRestoreZipFile(e) {
+    const file = e.target.files?.[0];
+    if (e.target) e.target.value = '';
+    if (file) {
+      workspaceState.restoreBackupZip(file);
+    }
+  }
 
   function handleOpenProjectFile(e) {
     const file = e.target.files?.[0];
@@ -77,7 +88,10 @@
 
   async function handleDeleteProject(proj, e) {
     if (e) e.stopPropagation();
-    const confirmMsg = `Are you sure you want to delete project "${proj.title}"?\nThis will permanently remove the audio file and its dialogue transcriptions from local storage.`;
+    const hasFolder = Boolean(workspaceState.folderName);
+    const confirmMsg = hasFolder
+      ? `Delete project "${proj.title}"?\nThis removes it from Easper and your workspace folder.`
+      : `Delete project "${proj.title}"?\nThis removes the audio and transcriptions from this browser.`;
     if (window.confirm(confirmMsg)) {
       await projectState.deleteProject(proj.id);
     }
@@ -229,6 +243,19 @@
         </div>
       </div>
 
+      <BackupWarningBanner
+        hasItems={projectState.projects.length > 0}
+        itemLabel="projects"
+      />
+
+      <input
+        type="file"
+        accept=".zip,application/zip"
+        bind:this={restoreZipInputEl}
+        onchange={handleRestoreZipFile}
+        style="display: none;"
+      />
+
       <!-- Projects Grid or Clean Empty State -->
       {#if filteredProjects.length === 0}
         <div class="starting-empty-state">
@@ -248,16 +275,42 @@
             </button>
           {:else}
             <h3>No projects yet</h3>
-            <p>Create your first transcription project to get started.</p>
-            <button
-              type="button"
-              class="btn-new-project-hero"
-              onclick={handleCreateNew}
-              style="margin-top: 10px;"
-            >
-              <i class="fa-solid fa-plus"></i>
-              <span>Create Project</span>
-            </button>
+            <p>
+              Create a new project or open an existing workspace folder on your
+              computer.
+            </p>
+            <div class="empty-actions-row">
+              <button
+                type="button"
+                class="btn-new-project-hero"
+                onclick={handleCreateNew}
+              >
+                <i class="fa-solid fa-plus"></i>
+                <span>Create Project</span>
+              </button>
+              {#if workspaceState.isSupported}
+                <button
+                  type="button"
+                  class="btn-open-project-hero"
+                  onclick={() =>
+                    workspaceState.status === 'needs_permission'
+                      ? workspaceState.reconnectFolder()
+                      : workspaceState.chooseFolder()}
+                >
+                  <i class="fa-solid fa-folder-open"></i>
+                  <span>Open Workspace Folder</span>
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="btn-open-project-hero"
+                  onclick={() => restoreZipInputEl?.click()}
+                >
+                  <i class="fa-solid fa-folder-open"></i>
+                  <span>Open Workspace (.zip)</span>
+                </button>
+              {/if}
+            </div>
           {/if}
         </div>
       {:else}
@@ -515,6 +568,15 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .empty-actions-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
   }
 
   .search-box {
